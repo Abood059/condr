@@ -567,6 +567,7 @@ impl Condr {
                 .call(EditorRequest::SaveEditorBuffer(EditorSaveRequest {
                     workspace_id,
                     buffer_id,
+                    force_overwrite: false,
                 }));
         }
     }
@@ -580,7 +581,7 @@ impl Condr {
         buffer_id: i64,
         action: EditorConflictAction,
     ) {
-        if action == EditorConflictAction::Reload
+        if action == EditorConflictAction::ReloadFromDisk
             && let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id))
         {
             editor.nvim.sync_queue.clear(editor.nvim.revision);
@@ -790,7 +791,7 @@ mod tests {
         LocalSyncQueue, LocalSyncState, NvimEditorState, apply_lines_delta,
         encode_keystroke_for_nvim,
     };
-    use condr_core::protocol::{EditorLinesDelta, EditorSyncState};
+    use condr_core::protocol::{EditorLinesDelta, EditorSyncStatus};
 
     #[test]
     fn local_sync_queue_coalesces_plain_edits_and_flushes_fifo() {
@@ -851,7 +852,7 @@ mod tests {
             first_line: 0,
             last_line: 1,
             lines: vec!["old server".into()],
-            sync: EditorSyncState::default(),
+            sync: EditorSyncStatus { dirty: false, conflicted: false, base_version: 1, disk_version: None },
         };
         assert!(!state.apply_update(condr_core::protocol::EditorUpdate::Lines(stale)));
         assert_eq!(state.lines, vec!["local"]);
@@ -862,7 +863,7 @@ mod tests {
             first_line: 0,
             last_line: 1,
             lines: vec!["localxy".into()],
-            sync: EditorSyncState::default(),
+            sync: EditorSyncStatus { dirty: false, conflicted: false, base_version: 1, disk_version: None },
         };
         assert!(state.apply_update(condr_core::protocol::EditorUpdate::Lines(fresh)));
         assert_eq!(state.lines, vec!["localxy"]);
@@ -889,7 +890,7 @@ mod tests {
                 first_line: 1,
                 last_line: 2,
                 lines: vec!["TWO".into(), "three".into()],
-                sync: EditorSyncState::default(),
+                sync: EditorSyncStatus { dirty: false, conflicted: false, base_version: 1, disk_version: None },
             },
         );
         assert_eq!(lines, vec!["one", "TWO", "three"]);

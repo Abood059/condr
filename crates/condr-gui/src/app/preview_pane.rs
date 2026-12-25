@@ -318,7 +318,7 @@ impl Condr {
                                                 pane_id,
                                                 workspace_id,
                                                 buffer_id,
-                                                condr_core::protocol::EditorConflictAction::Reload,
+                                                condr_core::protocol::EditorConflictAction::ReloadFromDisk,
                                             );
                                             cx.notify();
                                         });
@@ -335,7 +335,7 @@ impl Condr {
                                                 pane_id,
                                                 workspace_id,
                                                 buffer_id,
-                                                condr_core::protocol::EditorConflictAction::KeepMine,
+                                                condr_core::protocol::EditorConflictAction::KeepMineOverwrite,
                                             );
                                             cx.notify();
                                         });
