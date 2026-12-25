@@ -122,8 +122,7 @@ jobs:
           if [ "${GITHUB_REF_NAME}" = "feat/neovim-gpui-component" ]; then TAG="v0.3.6-neovim-gpui"; else TAG="v0.3.6-neovim"; fi
           cat << 'NOTES_EOF' > /tmp/release-notes.md
           Automated build from branch `${GITHUB_REF_NAME}`.
-
-Includes local-edit-then-sync queue (`LocalSyncQueue`), echo-loop suppression, stale remote delta guard, compact mode/sync/diagnostic header metadata, and coding-agent conflict resolution banner.
+          Includes local-edit-then-sync queue (`LocalSyncQueue`), echo-loop suppression, stale remote delta guard, compact mode/sync/diagnostic header metadata, and coding-agent conflict resolution banner.
 
           Includes:
           - Embedded headless Neovim engine (`condr-nvim`) with pure-Rust async MessagePack-RPC 2.0
