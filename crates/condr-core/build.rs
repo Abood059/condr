@@ -18,6 +18,7 @@ fn main() {
         "repository",
         "git",
         "files",
+        "editor",
         "agent",
         "admin",
         "layout",

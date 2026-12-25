@@ -32,6 +32,7 @@ pub(super) fn serve(requester: &Requester, call: InboundCall) -> bool {
             workspace_git::requests::serve(requester, request.into_call(responder))
         }
         Request::Files(request) => files::serve(requester, request.into_call(responder)),
+        Request::Editor(request) => editor::serve(requester, request.into_call(responder)),
         Request::Worktree(request) => worktrees::serve(requester, request.into_call(responder)),
         Request::Repository(request) => {
             repository_settings::serve(requester, request.into_call(responder))
@@ -57,6 +58,9 @@ pub(super) fn serve(requester: &Requester, call: InboundCall) -> bool {
 pub(super) fn cancel(requester: &Requester, id: u64) -> bool {
     let mut state = requester.state.lock().or_abort();
     if let Some(watch) = state.take_team_log_watch(requester.client_id, id) {
+        return watch.end();
+    }
+    if let Some(watch) = state.editors.take_watch(requester.client_id, id) {
         return watch.end();
     }
     match state.take_task_watch(requester.client_id, id) {

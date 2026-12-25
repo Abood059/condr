@@ -38,6 +38,7 @@ serde_json.workspace = true
 sha2.workspace = true
 toml_edit.workspace = true
 condr-core = { path = "../condr-core" }
+condr-nvim.workspace = true
 condr-client = { path = "../condr-client" }
 condr-host = { path = "../condr-host" }
 netwatch.workspace = true

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 mod admin;
 mod agent;
+mod editor;
 mod files;
 mod git;
 mod layout;
@@ -26,6 +27,14 @@ pub use admin::{
     SaveListen, SaveP2p, ServerClients, ServerInvite, ServerStatus, SetServerSettings, UsedOf,
 };
 pub use agent::{AgentHooks, AgentPrompt, AgentSkill, AgentStart, AgentWait};
+pub use editor::{
+    EditorBufferRef, EditorBufferSnapshot, EditorCompletionItem, EditorCompletionList,
+    EditorConflictAction, EditorConflictUpdate, EditorCursorUpdate, EditorDiagnostic,
+    EditorDiagnosticSeverity, EditorDiagnosticsUpdate, EditorHoverInfo, EditorKeysRequest,
+    EditorLinesDelta, EditorModeKind, EditorOpenRequest, EditorReloadedUpdate,
+    EditorResolveConflictRequest, EditorSaveReply, EditorSaveRequest, EditorSyncStatus,
+    EditorUpdate, EditorWatchRequest,
+};
 pub use files::{
     BrowseDirectory, FileMutationDone, FileMutationRequest, PathRequest, RefreshWorkspace,
 };

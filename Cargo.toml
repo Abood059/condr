@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/condr-core",
+    "crates/condr-nvim",
     "crates/condr-ghostty-vt",
     "crates/condr-client",
     "crates/condr-host",
@@ -12,6 +13,7 @@ members = [
 # `cargo xtask` builds its own crate; plain builds leave its tools out.
 default-members = [
     "crates/condr-core",
+    "crates/condr-nvim",
     "crates/condr-ghostty-vt",
     "crates/condr-client",
     "crates/condr-host",
@@ -34,6 +36,8 @@ atomicwrites = "0.4.4"
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 condr-ghostty-vt = { path = "crates/condr-ghostty-vt" }
+condr-nvim = { path = "crates/condr-nvim" }
+rmpv = "1.3"
 # Wire and Snapshot encoding (ADR 0028); the compiler pair runs only in condr-core's build.rs.
 prost = "0.14"
 prost-build = "0.14"

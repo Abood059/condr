@@ -6,6 +6,7 @@ mod client;
 mod clipboard_image;
 mod clones;
 mod config;
+mod editor;
 mod files;
 mod images;
 mod launch;
@@ -622,6 +623,7 @@ struct RuntimeState {
     /// Each connection's Team log watches, by Workspace (ADR 0082, ADR 0104).
     team_log_watches: std::collections::HashMap<u64, Vec<teams::TeamLogWatch>>,
     /// Each connection's Tasks watches (ADR 0068, ADR 0104).
+    editors: editor::EditorSessions,
     task_watches: std::collections::HashMap<
         u64,
         Vec<condr_core::protocol::Watch<condr_core::protocol::TaskUpdate>>,
@@ -852,6 +854,7 @@ impl RuntimeState {
             task_clients: std::collections::HashSet::new(),
             teams: None,
             team_log_watches: std::collections::HashMap::new(),
+            editors: editor::EditorSessions::default(),
             task_watches: std::collections::HashMap::new(),
             terminal_colors: None,
             shell_integration_dir: None,

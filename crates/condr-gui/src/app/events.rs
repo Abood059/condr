@@ -164,6 +164,55 @@ impl Condr {
                     ..IncomingEffect::default()
                 }
             }
+            Answer::OpenEditorBuffer { request, outcome, .. } => IncomingEffect {
+                notify: self.nvim_snapshot_answered(key, request.workspace_id, outcome, cx),
+                ..IncomingEffect::default()
+            },
+            Answer::SendEditorKeys { request, outcome, .. } => IncomingEffect {
+                notify: self.nvim_snapshot_answered(key, request.workspace_id, outcome, cx),
+                ..IncomingEffect::default()
+            },
+            Answer::ResolveEditorConflict { request, outcome, .. } => IncomingEffect {
+                notify: self.nvim_snapshot_answered(key, request.workspace_id, outcome, cx),
+                ..IncomingEffect::default()
+            },
+            Answer::SaveEditorBuffer { request, outcome, .. } => IncomingEffect {
+                notify: self.nvim_save_answered(
+                    key,
+                    request.workspace_id,
+                    request.buffer_id,
+                    outcome,
+                    cx,
+                ),
+                ..IncomingEffect::default()
+            },
+            Answer::RequestEditorCompletion { request, outcome, .. } => IncomingEffect {
+                notify: outcome.is_ok_and(|list| {
+                    self.nvim_completion_answered(
+                        key,
+                        request.workspace_id,
+                        request.buffer_id,
+                        list.items,
+                    )
+                }),
+                ..IncomingEffect::default()
+            },
+            Answer::RequestEditorHover { request, outcome, .. } => IncomingEffect {
+                notify: outcome.is_ok_and(|info| {
+                    self.nvim_hover_answered(
+                        key,
+                        request.workspace_id,
+                        request.buffer_id,
+                        info.contents,
+                    )
+                }),
+                ..IncomingEffect::default()
+            },
+            Answer::WatchEditor { request, outcome, .. } => IncomingEffect {
+                notify: self.nvim_watch_updated(key, request.workspace_id, outcome),
+                ..IncomingEffect::default()
+            },
+            Answer::CloseEditorBuffer { .. } => IncomingEffect::default(),
             Answer::BrowseDirectory { id, outcome, .. } => {
                 self.browsed_directory_answered(key, id, outcome.map_err(message), cx);
                 IncomingEffect {

@@ -5,6 +5,7 @@
 
 mod change_marks;
 mod edits;
+mod nvim_mode;
 mod rendering;
 
 use super::syntax::language_for;
@@ -37,6 +38,8 @@ pub(super) struct PreviewPaneState {
     /// What waits for a window: the action a landed save let through, or a dialog to
     /// open again with the Server's answer.
     pub(super) deferred: Vec<Continuation>,
+    /// Active `WatchEditor` stream ids per (connection, workspace).
+    pub(super) nvim_watches: HashMap<(ConnectionKey, WorkspaceId), u64>,
 }
 
 impl PreviewPaneState {
@@ -55,6 +58,9 @@ impl PreviewPaneState {
     ) -> Vec<Arc<DecodedImage>> {
         self.editors.retain(|(connection, id), _| {
             *connection != key || viewer_is(session, *id, ViewerKind::File)
+        });
+        self.nvim_watches.retain(|(connection, ws), _| {
+            *connection != key || session.is_some_and(|s| s.workspace(*ws).is_some())
         });
         if self
             .pending_line
@@ -160,6 +166,8 @@ pub(super) struct FileEditor {
     pub(super) source: bool,
     /// The lines the text changed against its Workspace's comparison (ADR 0050).
     pub(super) marks: change_marks::ChangeMarks,
+    /// Headless Neovim state for this pane when server-side Neovim is active.
+    pub(super) nvim: nvim_mode::NvimEditorState,
 }
 
 impl FileEditor {

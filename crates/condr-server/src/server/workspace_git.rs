@@ -824,6 +824,9 @@ fn refresh_workspace(
     if working_tree_changed {
         // The same batch is what the Files sidebar and Preview Panes follow (ADR 0018).
         state.publish_background(SessionEvent::WorkspaceFilesChanged { workspace_id });
+        drop(state);
+        editor::notify_workspace_files_changed(&shared, workspace_id);
+        return Some(outcome);
     }
     Some(outcome)
 }

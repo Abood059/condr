@@ -1,0 +1,182 @@
+// Headless Neovim code editor service: modal editing, LSP diagnostics/completion/hover,
+// and coding-agent conflict coordination over Condr's native protocol.
+
+syntax = "proto3";
+
+package condr.v1;
+
+import "condr/v1/handshake.proto";
+
+// Headless Neovim editor backend owned by `condr-server` per Workspace.
+service EditorService {
+  // Opens (or focuses) a Workspace file in headless Neovim with `buftype=acwrite`.
+  rpc OpenEditorBuffer(EditorOpenRequest) returns (EditorBufferSnapshot);
+  // Closes an open editor buffer in headless Neovim.
+  rpc CloseEditorBuffer(EditorBufferRef) returns (Empty);
+  // Sends Neovim key notation (e.g. `<Esc>`, `i`, `dd`, `:w<CR>`) and returns fresh state.
+  rpc SendEditorKeys(EditorKeysRequest) returns (EditorBufferSnapshot);
+  // Saves the buffer through Condr's optimistic versioned writer.
+  rpc SaveEditorBuffer(EditorSaveRequest) returns (EditorSaveReply);
+  // Resolves a concurrent modification conflict between manual edits and a coding agent.
+  rpc ResolveEditorConflict(EditorResolveConflictRequest) returns (EditorBufferSnapshot);
+  // Requests LSP completion items at the current cursor position.
+  rpc RequestEditorCompletion(EditorBufferRef) returns (EditorCompletionList);
+  // Requests LSP hover documentation at the current cursor position.
+  rpc RequestEditorHover(EditorBufferRef) returns (EditorHoverInfo);
+  // Streams incremental editor updates (line deltas, mode/cursor, diagnostics, conflicts).
+  rpc WatchEditor(EditorWatchRequest) returns (stream EditorUpdate);
+}
+
+message EditorOpenRequest {
+  uint64 workspace_id = 1;
+  string path = 2;
+}
+
+message EditorBufferRef {
+  uint64 workspace_id = 1;
+  int64 buffer_id = 2;
+}
+
+message EditorKeysRequest {
+  uint64 workspace_id = 1;
+  int64 buffer_id = 2;
+  string keys = 3;
+}
+
+message EditorSaveRequest {
+  uint64 workspace_id = 1;
+  int64 buffer_id = 2;
+  // When true, overwrites disk unconditionally after explicit user confirmation.
+  bool force_overwrite = 3;
+}
+
+message EditorSaveReply {
+  oneof outcome {
+    uint64 saved_version = 1;
+    uint64 conflict_disk_version = 2;
+  }
+}
+
+enum EditorConflictAction {
+  EDITOR_CONFLICT_ACTION_UNSPECIFIED = 0;
+  EDITOR_CONFLICT_ACTION_RELOAD_FROM_DISK = 1;
+  EDITOR_CONFLICT_ACTION_KEEP_MINE_OVERWRITE = 2;
+}
+
+message EditorResolveConflictRequest {
+  uint64 workspace_id = 1;
+  int64 buffer_id = 2;
+  EditorConflictAction action = 3;
+}
+
+message EditorWatchRequest {
+  uint64 workspace_id = 1;
+}
+
+enum EditorModeKind {
+  EDITOR_MODE_KIND_UNSPECIFIED = 0;
+  EDITOR_MODE_KIND_NORMAL = 1;
+  EDITOR_MODE_KIND_INSERT = 2;
+  EDITOR_MODE_KIND_VISUAL = 3;
+  EDITOR_MODE_KIND_REPLACE = 4;
+  EDITOR_MODE_KIND_COMMAND = 5;
+  EDITOR_MODE_KIND_OTHER = 6;
+}
+
+enum EditorDiagnosticSeverity {
+  EDITOR_DIAGNOSTIC_SEVERITY_UNSPECIFIED = 0;
+  EDITOR_DIAGNOSTIC_SEVERITY_ERROR = 1;
+  EDITOR_DIAGNOSTIC_SEVERITY_WARNING = 2;
+  EDITOR_DIAGNOSTIC_SEVERITY_INFO = 3;
+  EDITOR_DIAGNOSTIC_SEVERITY_HINT = 4;
+}
+
+message EditorDiagnostic {
+  uint32 start_line = 1;
+  uint32 start_col = 2;
+  uint32 end_line = 3;
+  uint32 end_col = 4;
+  EditorDiagnosticSeverity severity = 5;
+  string message = 6;
+  string source = 7;
+}
+
+message EditorSyncStatus {
+  bool dirty = 1;
+  bool conflicted = 2;
+  uint64 base_version = 3;
+  optional uint64 disk_version = 4;
+}
+
+message EditorBufferSnapshot {
+  int64 buffer_id = 1;
+  string path = 2;
+  uint64 revision = 3;
+  repeated string lines = 4;
+  EditorModeKind mode = 5;
+  uint32 cursor_line = 6;
+  uint32 cursor_col = 7;
+  EditorSyncStatus sync = 8;
+  repeated EditorDiagnostic diagnostics = 9;
+}
+
+message EditorCompletionItem {
+  string label = 1;
+  string detail = 2;
+  string insert_text = 3;
+  uint32 kind = 4;
+}
+
+message EditorCompletionList {
+  repeated EditorCompletionItem items = 1;
+}
+
+message EditorHoverInfo {
+  string contents = 1;
+}
+
+message EditorLinesDelta {
+  int64 buffer_id = 1;
+  uint64 revision = 2;
+  uint32 first_line = 3;
+  uint32 last_line = 4;
+  repeated string lines = 5;
+  EditorSyncStatus sync = 6;
+}
+
+message EditorCursorUpdate {
+  int64 buffer_id = 1;
+  EditorModeKind mode = 2;
+  uint32 cursor_line = 3;
+  uint32 cursor_col = 4;
+  EditorSyncStatus sync = 5;
+}
+
+message EditorDiagnosticsUpdate {
+  int64 buffer_id = 1;
+  repeated EditorDiagnostic diagnostics = 2;
+}
+
+message EditorReloadedUpdate {
+  int64 buffer_id = 1;
+  string path = 2;
+  uint64 new_version = 3;
+  repeated string lines = 4;
+}
+
+message EditorConflictUpdate {
+  int64 buffer_id = 1;
+  string path = 2;
+  uint64 base_version = 3;
+  uint64 disk_version = 4;
+}
+
+message EditorUpdate {
+  oneof update {
+    EditorLinesDelta lines = 1;
+    EditorCursorUpdate cursor = 2;
+    EditorDiagnosticsUpdate diagnostics = 3;
+    EditorReloadedUpdate reloaded = 4;
+    EditorConflictUpdate conflict = 5;
+  }
+}

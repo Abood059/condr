@@ -6,3 +6,12 @@ preview:
   no_frames:
     en: the image has no frames
     zh-CN: 图片没有任何帧
+  nvim_conflict_banner:
+    en: File changed on disk while you have unsaved edits
+    zh-CN: 磁盘上的文件已被修改，而你还有未保存的更改
+  nvim_conflict_reload:
+    en: Reload agent version
+    zh-CN: 重新加载磁盘版本
+  nvim_conflict_keep_mine:
+    en: Keep mine and overwrite
+    zh-CN: 保留我的版本并覆盖
