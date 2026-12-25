@@ -120,21 +120,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v0.3.6-neovim"
-          NOTES="Automated build from branch \`feat/neovim-embedded-editor\` (commit \`${GITHUB_SHA::8}\`).
+          cat << 'NOTES_EOF' > /tmp/release-notes.md
+          Automated build from branch `feat/neovim-embedded-editor`.
 
-Includes:
-- Embedded headless Neovim engine (\`condr-nvim\`) with pure-Rust async MessagePack-RPC 2.0
-- Optimistic versioned buffer synchronization (\`buftype=acwrite\`) and coding-agent conflict detection/resolution
-- \`EditorService\` protobuf protocol in \`condr-core\` & \`condr-server\`
-- Native GPUI Neovim editor integration in \`condr-gui\`"
-
+          Includes:
+          - Embedded headless Neovim engine (`condr-nvim`) with pure-Rust async MessagePack-RPC 2.0
+          - Optimistic versioned buffer synchronization (`buftype=acwrite`) and coding-agent conflict detection/resolution
+          - `EditorService` protobuf protocol in `condr-core` & `condr-server`
+          - Native GPUI Neovim editor integration in `condr-gui`
+          NOTES_EOF
+          sed -i 's/^          //' /tmp/release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --notes "$NOTES" --target "${{ github.sha }}"
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md --target "${{ github.sha }}"
           else
             gh release create "$TAG" dist/* \
               --prerelease \
               --target "${{ github.sha }}" \
               --title "Condr v0.3.6 + Embedded Neovim (Linux x86_64)" \
-              --notes "$NOTES"
+              --notes-file /tmp/release-notes.md
           fi
