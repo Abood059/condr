@@ -246,6 +246,9 @@ actions!(
         ZoomWindow,
         ToggleFullScreen,
         SaveFile,
+        TriggerEditorCompletion,
+        TriggerEditorHover,
+        DismissEditorOverlay,
         OpenFirstRunSetup
     ]
 );

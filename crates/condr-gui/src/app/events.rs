@@ -209,7 +209,7 @@ impl Condr {
                 ..IncomingEffect::default()
             },
             Answer::WatchEditor { request, outcome, .. } => IncomingEffect {
-                notify: self.nvim_watch_updated(key, request.workspace_id, outcome),
+                notify: self.nvim_watch_updated(key, request.workspace_id, outcome, cx),
                 ..IncomingEffect::default()
             },
             Answer::CloseEditorBuffer { .. } => IncomingEffect::default(),

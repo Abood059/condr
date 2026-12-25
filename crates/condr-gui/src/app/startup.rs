@@ -24,6 +24,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", TerminalTab, Some("CondrTerminal")),
         KeyBinding::new("shift-tab", TerminalBackTab, Some("CondrTerminal")),
         KeyBinding::new(secondary!("s"), SaveFile, Some("CondrPreview")),
+        KeyBinding::new("ctrl-space", TriggerEditorCompletion, Some("CondrPreview")),
+        KeyBinding::new("alt-k", TriggerEditorHover, Some("CondrPreview")),
+        KeyBinding::new("escape", DismissEditorOverlay, Some("CondrPreview")),
         KeyBinding::new(
             secondary!("s"),
             super::settings::SaveRepositories,

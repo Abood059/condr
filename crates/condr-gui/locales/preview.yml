@@ -27,3 +27,15 @@ preview:
   nvim_sync_offline:
     en: Offline — edits queued locally
     zh-CN: 离线 — 修改已在本地排队
+  nvim_hover_title:
+    en: Documentation
+    zh-CN: 文档说明
+  nvim_completion_title:
+    en: Completions
+    zh-CN: 自动补全
+  nvim_diagnostics_title:
+    en: Problems
+    zh-CN: 问题
+  nvim_dismiss:
+    en: Close
+    zh-CN: 关闭

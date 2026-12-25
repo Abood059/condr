@@ -342,11 +342,242 @@ impl Condr {
                                     }),
                             )
                     });
+                let hover_card = editor.nvim.hover.as_ref().map(|hover_text| {
+                    let owner_close = cx.weak_entity();
+                    let hover_text = hover_text.clone();
+                    v_flex()
+                        .debug_selector(|| "file-nvim-hover".into())
+                        .absolute()
+                        .top_2()
+                        .right_3()
+                        .max_w(px(460.0))
+                        .p_2()
+                        .gap_1()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(theme.radius)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!("preview.nvim_hover_title")),
+                                )
+                                .child(
+                                    Button::new("nvim-hover-dismiss")
+                                        .small()
+                                        .label(t!("preview.nvim_dismiss"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = owner_close.update(cx, |this, cx| {
+                                                if this.nvim_dismiss_overlays(key, pane_id) {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.foreground)
+                                .child(hover_text),
+                        )
+                });
+
+                let completion_card = (!editor.nvim.completions.is_empty()).then(|| {
+                    let owner_close = cx.weak_entity();
+                    let items: Vec<_> = editor
+                        .nvim
+                        .completions
+                        .iter()
+                        .take(10)
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            let owner_pick = cx.weak_entity();
+                            let label = item.label.clone();
+                            let detail = item.detail.clone();
+                            let kind_label = item.kind.clone();
+                            let selected = idx == editor.nvim.completion_selected;
+                            h_flex()
+                                .id(("nvim-completion-item", idx))
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded(theme.radius)
+                                .when(selected, |this| this.bg(theme.accent.opacity(0.2)))
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner_pick.update(cx, |this, cx| {
+                                        this.nvim_accept_completion(key, pane_id, idx, window, cx);
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme.foreground)
+                                        .child(label),
+                                )
+                                .when(!kind_label.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(kind_label),
+                                    )
+                                })
+                                .when(!detail.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(detail),
+                                    )
+                                })
+                        })
+                        .collect();
+
+                    v_flex()
+                        .debug_selector(|| "file-nvim-completions".into())
+                        .absolute()
+                        .top_2()
+                        .left_3()
+                        .w(px(360.0))
+                        .p_2()
+                        .gap_1()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(theme.radius)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!("preview.nvim_completion_title")),
+                                )
+                                .child(
+                                    Button::new("nvim-completions-dismiss")
+                                        .small()
+                                        .label(t!("preview.nvim_dismiss"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = owner_close.update(cx, |this, cx| {
+                                                if this.nvim_dismiss_overlays(key, pane_id) {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                ),
+                        )
+                        .children(items)
+                });
+
+                let diagnostics_strip = (!editor.nvim.diagnostics.is_empty()).then(|| {
+                    let rows: Vec<_> = editor
+                        .nvim
+                        .diagnostics
+                        .iter()
+                        .take(4)
+                        .enumerate()
+                        .map(|(idx, diag)| {
+                            let owner_jump = cx.weak_entity();
+                            let line = diag.line;
+                            let color = match diag.severity {
+                                condr_core::protocol::EditorDiagnosticSeverity::Error => {
+                                    theme.danger
+                                }
+                                condr_core::protocol::EditorDiagnosticSeverity::Warning => {
+                                    theme.warning
+                                }
+                                _ => theme.muted_foreground,
+                            };
+                            let loc = format!("L{}:{}", diag.line + 1, diag.col + 1);
+                            let msg = if diag.source.is_empty() {
+                                diag.message.clone()
+                            } else {
+                                format!("[{}] {}", diag.source, diag.message)
+                            };
+                            h_flex()
+                                .id(("nvim-diag-row", idx))
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner_jump.update(cx, |this, cx| {
+                                        this.nvim_jump_to_diagnostic(key, pane_id, line, window, cx);
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(color)
+                                        .child(loc),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(msg),
+                                )
+                        })
+                        .collect();
+
+                    v_flex()
+                        .debug_selector(|| "file-nvim-diagnostics".into())
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "{} ({})",
+                                    t!("preview.nvim_diagnostics_title"),
+                                    editor.nvim.diagnostics.len()
+                                )),
+                        )
+                        .children(rows)
+                });
+
                 v_flex()
                     .debug_selector(|| "file-body".into())
                     .key_context("CondrPreview")
                     .on_action(cx.listener(move |this, _: &SaveFile, window, cx| {
                         this.save_file(key, pane_id, None, window, cx);
+                    }))
+                    .on_action(cx.listener(move |this, _: &TriggerEditorCompletion, _, _| {
+                        this.nvim_trigger_completion(key, pane_id);
+                    }))
+                    .on_action(cx.listener(move |this, _: &TriggerEditorHover, _, _| {
+                        this.nvim_trigger_hover(key, pane_id);
+                    }))
+                    .on_action(cx.listener(move |this, _: &DismissEditorOverlay, _, cx| {
+                        if this.nvim_dismiss_overlays(key, pane_id) {
+                            cx.notify();
+                        }
                     }))
                     .flex_1()
                     .min_h_0()
@@ -359,6 +590,7 @@ impl Condr {
                     .children(conflict_banner)
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_h_0()
                             .w_full()
@@ -370,8 +602,11 @@ impl Condr {
                                     .font_family(theme.mono_font_family.clone())
                                     .text_size(px(self.code_font_size))
                                     .h(relative(1.)),
-                            ),
+                            )
+                            .children(completion_card)
+                            .children(hover_card),
                     )
+                    .children(diagnostics_strip)
                     .into_any_element()
             }
             (
@@ -717,6 +952,7 @@ impl Condr {
                 .images
                 .want((key, workspace_id, shown_path.clone()));
         }
+        let open_nvim = !same_file && content == FileViewContent::Text && version.is_some();
         editor.content = content;
         let language = language_for(&shown_path);
         editor.state.update(cx, |state, cx| {
@@ -746,6 +982,9 @@ impl Condr {
         });
         // `set_value` emits no change event.
         self.schedule_change_marks(key, pane_id, cx);
+        if open_nvim {
+            self.nvim_open_buffer(key, workspace_id, shown_path);
+        }
     }
 
     /// The Editor's text moved: it is unsaved while it differs from what was read.

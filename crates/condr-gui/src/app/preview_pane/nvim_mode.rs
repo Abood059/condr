@@ -1,11 +1,12 @@
-//! Client-side state, local-edit-then-sync queue, and protocol helpers for driving the
-//! Preview Pane's `gpui-component` Editor from Condr's server-side headless Neovim engine
-//! (`EditorService`).
+//! Client-side state, local-edit-then-sync queue, LSP diagnostic decorations, and protocol
+//! helpers for driving the Preview Pane's `gpui-component` Editor from Condr's server-side
+//! headless Neovim engine (`EditorService`).
 //!
 //! Architecture:
 //! - **Separation of presentation and brain**: `gpui-kit::component::input` (backed by
 //!   `gpui-component`) renders text, syntax highlighting, line numbers, gutter marks, and
-//!   diagnostics; headless Neovim on `condr-server` owns modal semantics, LSP, and macros.
+//!   LSP diagnostic markers; headless Neovim on `condr-server` owns modal semantics, LSP,
+//!   and macros.
 //! - **Local-edit-then-sync**: Edits apply immediately to the local GPUI `EditorState`
 //!   (zero latency on remote Workspaces and full resilience across disconnects), are queued
 //!   locally in FIFO order, and synchronize asynchronously to `condr-server` when online.
@@ -14,6 +15,7 @@
 //!   and stale server deltas behind `local_revision` are ignored while local edits are queued.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use condr_core::WorkspaceId;
 use condr_core::protocol::{
@@ -22,9 +24,16 @@ use condr_core::protocol::{
     EditorModeKind, EditorOpenRequest, EditorRequest, EditorResolveConflictRequest,
     EditorSaveReply, EditorSaveRequest, EditorUpdate, EditorWatchRequest, Failure, kind,
 };
+use gpui_kit::component::input::{
+    GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration,
+    OverviewRulerDecorationCollection, OverviewRulerLane,
+};
 use relative_path::RelativePathBuf;
 
 use super::*;
+
+/// Overview ruler opacity matching `change_marks.rs`.
+const DIAG_RULER_OPACITY: f32 = 0.85;
 
 /// Synchronization state shown in the Preview Pane header when Neovim mode is active.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,8 +80,6 @@ impl LocalSyncQueue {
     pub(in crate::app) fn enqueue(&mut self, keys: String) -> u64 {
         self.local_revision += 1;
         let rev = self.local_revision;
-        // Coalesce consecutive un-dispatched plain character batches while offline or busy
-        // to keep remote sync payloads compact and ordered.
         if let Some(last) = self.pending.back_mut()
             && !keys.starts_with('<')
             && !last.keys.starts_with('<')
@@ -120,6 +127,7 @@ impl LocalSyncQueue {
     }
 
     /// Marks the connection online so queued edits can flush immediately.
+    #[allow(dead_code)]
     pub(in crate::app) fn mark_online(&mut self) {
         self.offline = false;
     }
@@ -138,10 +146,6 @@ impl LocalSyncQueue {
 
     pub(in crate::app) fn pending_count(&self) -> usize {
         self.pending.len() + usize::from(self.in_flight.is_some())
-    }
-
-    pub(in crate::app) fn is_offline(&self) -> bool {
-        self.offline
     }
 
     pub(in crate::app) fn state(&self, conflicted: bool) -> LocalSyncState {
@@ -163,8 +167,6 @@ impl LocalSyncQueue {
     }
 
     /// Whether a remote delta with `remote_revision` should be applied right now.
-    /// While local edits are queued or in flight, older server revisions are skipped so
-    /// the local view never jumps backward during high-latency typing.
     pub(in crate::app) fn should_apply_remote_delta(&self, remote_revision: u64) -> bool {
         if !self.has_unsynced() {
             return true;
@@ -173,33 +175,139 @@ impl LocalSyncQueue {
     }
 }
 
+/// Gutter and right-lane scrollbar decorations for LSP errors & warnings inside
+/// `gpui-kit::component::input::EditorState`.
+#[derive(Default)]
+struct DiagnosticMarks {
+    collections: Option<(
+        GutterDecorationCollection,
+        OverviewRulerDecorationCollection,
+    )>,
+}
+
+impl DiagnosticMarks {
+    fn ensure_collections(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        if self.collections.is_none() {
+            self.collections = Some(state.update(cx, |state, cx| {
+                (
+                    state.create_gutter_decorations_collection(Vec::new(), cx),
+                    state.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                )
+            }));
+        }
+    }
+
+    fn apply(
+        &mut self,
+        state: &Entity<EditorState>,
+        diagnostics: &[EditorDiagnostic],
+        cx: &mut App,
+    ) {
+        if diagnostics.is_empty() {
+            if let Some((gutter, ruler)) = &self.collections {
+                gutter.set(Vec::new(), cx);
+                ruler.set(Vec::new(), cx);
+            }
+            return;
+        }
+        self.ensure_collections(state, cx);
+        let text = state.read(cx).value();
+        let ranges = diagnostic_byte_ranges(text.as_ref(), diagnostics);
+        let theme = cx.theme();
+        let mut gutter_bars = Vec::with_capacity(ranges.len());
+        let mut ruler_marks = Vec::with_capacity(ranges.len());
+        for (range, severity) in ranges {
+            let color = match severity {
+                EditorDiagnosticSeverity::Error => theme.danger,
+                EditorDiagnosticSeverity::Warning => theme.warning,
+                _ => theme.muted_foreground,
+            };
+            gutter_bars.push(GutterDecoration::new(range.clone()).with_color(color));
+            ruler_marks.push(
+                OverviewRulerDecoration::new(range)
+                    .with_lane(OverviewRulerLane::Right)
+                    .with_color(color.opacity(DIAG_RULER_OPACITY)),
+            );
+        }
+        if let Some((gutter, ruler)) = &self.collections {
+            gutter.set(gutter_bars, cx);
+            ruler.set(ruler_marks, cx);
+        }
+    }
+}
+
+/// Converts 0-based line/column LSP diagnostics into clamped UTF-8 byte ranges within `text`.
+pub(in crate::app) fn diagnostic_byte_ranges(
+    text: &str,
+    diagnostics: &[EditorDiagnostic],
+) -> Vec<(Range<usize>, EditorDiagnosticSeverity)> {
+    if text.is_empty() || diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_count = line_starts.len();
+
+    let mut out = Vec::with_capacity(diagnostics.len());
+    for diag in diagnostics {
+        let start_line = (diag.line as usize).min(line_count.saturating_sub(1));
+        let end_line = (diag.end_line as usize).clamp(start_line, line_count.saturating_sub(1));
+
+        let start_line_byte = line_starts[start_line];
+        let start_line_end = line_starts
+            .get(start_line + 1)
+            .copied()
+            .unwrap_or(text.len());
+        let end_line_byte = line_starts[end_line];
+        let end_line_end = line_starts
+            .get(end_line + 1)
+            .copied()
+            .unwrap_or(text.len());
+
+        let start = clamp_utf8_offset(
+            text,
+            (start_line_byte + diag.col as usize).min(start_line_end),
+        );
+        let mut end = clamp_utf8_offset(
+            text,
+            (end_line_byte + diag.end_col as usize).min(end_line_end),
+        );
+        if end <= start {
+            end = start_line_end;
+        }
+        out.push((start..end.max(start), diag.severity));
+    }
+    out
+}
+
+fn clamp_utf8_offset(text: &str, mut byte_offset: usize) -> usize {
+    byte_offset = byte_offset.min(text.len());
+    while byte_offset > 0 && !text.is_char_boundary(byte_offset) {
+        byte_offset -= 1;
+    }
+    byte_offset
+}
+
 /// Per-pane Neovim editor state maintained in `condr-gui`.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(in crate::app) struct NvimEditorState {
-    /// Active Neovim buffer handle on the server (`None` if falling back to plain editor).
     pub(in crate::app) buffer_id: Option<i64>,
-    /// Whether the server reported a compatible `nvim` backend (`false` triggers graceful fallback).
     pub(in crate::app) available: bool,
     pub(in crate::app) revision: u64,
     pub(in crate::app) mode: EditorModeKind,
     pub(in crate::app) cursor_line: u32,
     pub(in crate::app) cursor_col: u32,
     pub(in crate::app) dirty: bool,
-    /// Present when unsaved manual edits collided with a coding agent's disk write.
     pub(in crate::app) conflict: Option<(u64, u64)>,
-    /// Current buffer lines mirrored for incremental delta application.
     pub(in crate::app) lines: Vec<String>,
-    /// Active LSP diagnostics for underlines and status counts.
     pub(in crate::app) diagnostics: Vec<EditorDiagnostic>,
-    /// Active LSP completion popup items.
     pub(in crate::app) completions: Vec<EditorCompletionItem>,
     pub(in crate::app) completion_selected: usize,
-    /// Active LSP hover markdown/plaintext tooltip.
     pub(in crate::app) hover: Option<String>,
-    /// Local-edit-then-sync queue protecting responsiveness and offline edits.
     pub(in crate::app) sync_queue: LocalSyncQueue,
-    /// Guard raised while applying server updates into `gpui-kit`'s `EditorState`.
     suppress_echo: bool,
+    diagnostic_marks: DiagnosticMarks,
 }
 
 impl NvimEditorState {
@@ -219,8 +327,11 @@ impl NvimEditorState {
         self.sync_queue.state(self.conflict.is_some())
     }
 
-    /// Applies an authoritative buffer snapshot from the server and acknowledges any
-    /// in-flight local batch. If more local edits remain queued, preserves `dirty`.
+    /// Paints current LSP diagnostics into `EditorState`'s gutter and right overview ruler.
+    pub(in crate::app) fn sync_diagnostic_marks(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        self.diagnostic_marks.apply(state, &self.diagnostics, cx);
+    }
+
     pub(in crate::app) fn apply_snapshot(&mut self, snap: EditorBufferSnapshot) {
         self.available = true;
         self.buffer_id = Some(snap.buffer_id);
@@ -301,7 +412,6 @@ impl NvimEditorState {
         (errors, warnings)
     }
 
-    /// Returns localized banner copy and button labels when a coding-agent conflict is active.
     pub(in crate::app) fn conflict_banner_labels(&self) -> Option<(String, String, String)> {
         self.conflict.map(|_| {
             (
@@ -312,7 +422,6 @@ impl NvimEditorState {
         })
     }
 
-    /// Localized status label for the current local-edit-then-sync state.
     pub(in crate::app) fn sync_status_label(&self) -> Option<String> {
         match self.sync_state() {
             LocalSyncState::Synced => {
@@ -425,9 +534,6 @@ pub(in crate::app) fn encode_keystroke_for_nvim(
 }
 
 impl Condr {
-    /// Requests the server to open `path` in its headless Neovim engine and starts a watch
-    /// for the Workspace if one is not already active.
-    #[allow(dead_code)]
     pub(in crate::app) fn nvim_open_buffer(
         &mut self,
         key: ConnectionKey,
@@ -465,10 +571,6 @@ impl Condr {
         }
     }
 
-    /// Queues a local edit/keystroke batch immediately and flushes it to `condr-server`
-    /// if the connection is online and idle. Keeps editing responsive even on high-latency
-    /// or disconnected remote Workspaces.
-    #[allow(dead_code)]
     pub(in crate::app) fn nvim_queue_local_keys(
         &mut self,
         key: ConnectionKey,
@@ -488,8 +590,6 @@ impl Condr {
         self.nvim_flush_pending_sync(key, pane_id, workspace_id, buffer_id);
     }
 
-    /// Dispatches the next queued local batch for `(key, pane_id)` when online and idle.
-    #[allow(dead_code)]
     pub(in crate::app) fn nvim_flush_pending_sync(
         &mut self,
         key: ConnectionKey,
@@ -506,7 +606,6 @@ impl Condr {
             return;
         };
         let Some(connection) = self.connection_mut(key) else {
-            // Connection dropped before send: re-queue locally without losing edits.
             if let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id)) {
                 editor.nvim.sync_queue.mark_offline();
             }
@@ -521,8 +620,6 @@ impl Condr {
             }));
     }
 
-    /// Marks all Neovim buffers on `key` offline so edits continue queuing locally.
-    #[allow(dead_code)]
     pub(in crate::app) fn nvim_connection_offline(&mut self, key: ConnectionKey) {
         for ((conn, _), editor) in &mut self.preview_pane.editors {
             if *conn == key && editor.nvim.available {
@@ -531,7 +628,6 @@ impl Condr {
         }
     }
 
-    /// Marks all Neovim buffers on `key` online and flushes queued local edits in FIFO order.
     #[allow(dead_code)]
     pub(in crate::app) fn nvim_connection_online(&mut self, key: ConnectionKey) {
         let to_flush: Vec<(PaneId, WorkspaceId, i64)> = self
@@ -553,7 +649,6 @@ impl Condr {
         }
     }
 
-    /// Requests saving the server-side Neovim buffer via Condr's optimistic versioned write.
     #[allow(dead_code)]
     pub(in crate::app) fn nvim_save_buffer(
         &mut self,
@@ -572,7 +667,6 @@ impl Condr {
         }
     }
 
-    /// Resolves a coding-agent conflict banner (`Reload` or `KeepMine`).
     pub(in crate::app) fn nvim_resolve_conflict(
         &mut self,
         key: ConnectionKey,
@@ -597,8 +691,6 @@ impl Condr {
         }
     }
 
-    /// Triggers LSP completion or hover for the active Neovim cursor position.
-    #[allow(dead_code)]
     pub(in crate::app) fn nvim_request_lsp(
         &mut self,
         key: ConnectionKey,
@@ -620,8 +712,89 @@ impl Condr {
         }
     }
 
-    /// Handles an `EditorBufferSnapshot` answer (from Open, SendKeys, or ResolveConflict).
-    /// Automatically drains the next queued local batch once the prior batch is acked.
+    pub(in crate::app) fn nvim_trigger_completion(&mut self, key: ConnectionKey, pane_id: PaneId) {
+        let Some(editor) = self.preview_pane.editors.get(&(key, pane_id)) else {
+            return;
+        };
+        let Some(buffer_id) = editor.nvim.buffer_id else {
+            return;
+        };
+        self.nvim_request_lsp(key, editor.workspace_id, buffer_id, false);
+    }
+
+    pub(in crate::app) fn nvim_trigger_hover(&mut self, key: ConnectionKey, pane_id: PaneId) {
+        let Some(editor) = self.preview_pane.editors.get(&(key, pane_id)) else {
+            return;
+        };
+        let Some(buffer_id) = editor.nvim.buffer_id else {
+            return;
+        };
+        self.nvim_request_lsp(key, editor.workspace_id, buffer_id, true);
+    }
+
+    pub(in crate::app) fn nvim_dismiss_overlays(
+        &mut self,
+        key: ConnectionKey,
+        pane_id: PaneId,
+    ) -> bool {
+        let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id)) else {
+            return false;
+        };
+        let had = !editor.nvim.completions.is_empty() || editor.nvim.hover.is_some();
+        editor.nvim.completions.clear();
+        editor.nvim.completion_selected = 0;
+        editor.nvim.hover = None;
+        had
+    }
+
+    pub(in crate::app) fn nvim_accept_completion(
+        &mut self,
+        key: ConnectionKey,
+        pane_id: PaneId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let insert_text = {
+            let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id)) else {
+                return;
+            };
+            let Some(item) = editor.nvim.completions.get(index) else {
+                return;
+            };
+            let text = if item.insert_text.is_empty() {
+                item.label.clone()
+            } else {
+                item.insert_text.clone()
+            };
+            editor.nvim.completions.clear();
+            editor.nvim.completion_selected = 0;
+            editor.nvim.begin_remote_apply();
+            editor.state.update(cx, |state, cx| {
+                state.insert(&text, window, cx);
+            });
+            editor.nvim.end_remote_apply();
+            text
+        };
+        self.nvim_queue_local_keys(key, pane_id, insert_text);
+        cx.notify();
+    }
+
+    pub(in crate::app) fn nvim_jump_to_diagnostic(
+        &mut self,
+        key: ConnectionKey,
+        pane_id: PaneId,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.preview_pane.editors.get(&(key, pane_id)) {
+            editor.state.update(cx, |state, cx| {
+                land_on_line(state, line, window, cx);
+            });
+        }
+    }
+
     pub(in crate::app) fn nvim_snapshot_answered(
         &mut self,
         key: ConnectionKey,
@@ -639,6 +812,7 @@ impl Condr {
                         editor.nvim.apply_snapshot(snap.clone());
                         editor.dirty = editor.nvim.dirty;
                         editor.disk_changed = editor.nvim.conflict.is_some();
+                        editor.nvim.sync_diagnostic_marks(&editor.state, cx);
                         editor.nvim.end_remote_apply();
                         if editor.nvim.sync_queue.has_unsynced()
                             && let Some(buffer_id) = editor.nvim.buffer_id
@@ -654,7 +828,6 @@ impl Condr {
                 updated
             }
             Err(failure) if failure.is(kind::UNAVAILABLE) => {
-                // Graceful fallback: server has no compatible `nvim`; keep plain EditorState.
                 for ((conn, _), editor) in &mut self.preview_pane.editors {
                     if *conn == key && editor.workspace_id == workspace_id {
                         editor.nvim.available = false;
@@ -670,7 +843,6 @@ impl Condr {
         }
     }
 
-    /// Handles a `SaveEditorBuffer` answer, flagging a conflict banner if the agent won the race.
     pub(in crate::app) fn nvim_save_answered(
         &mut self,
         key: ConnectionKey,
@@ -714,18 +886,19 @@ impl Condr {
         }
     }
 
-    /// Applies a streaming `EditorUpdate` from `WatchEditor` with echo-loop suppression.
     pub(in crate::app) fn nvim_watch_updated(
         &mut self,
         key: ConnectionKey,
         workspace_id: WorkspaceId,
         outcome: Result<EditorUpdate, Failure>,
+        cx: &mut App,
     ) -> bool {
         let Ok(update) = outcome else {
             self.preview_pane.nvim_watches.remove(&(key, workspace_id));
             self.nvim_connection_offline(key);
             return false;
         };
+        let is_diag = matches!(update, EditorUpdate::Diagnostics(_));
         let mut changed = false;
         for ((conn, _), editor) in &mut self.preview_pane.editors {
             if *conn == key && editor.workspace_id == workspace_id {
@@ -733,6 +906,9 @@ impl Condr {
                 if editor.nvim.apply_update(update.clone()) {
                     editor.dirty = editor.nvim.dirty;
                     editor.disk_changed = editor.nvim.conflict.is_some();
+                    if is_diag {
+                        editor.nvim.sync_diagnostic_marks(&editor.state, cx);
+                    }
                     changed = true;
                 }
                 editor.nvim.end_remote_apply();
@@ -741,7 +917,6 @@ impl Condr {
         changed
     }
 
-    /// Stores LSP completion items for the matching buffer's popover.
     pub(in crate::app) fn nvim_completion_answered(
         &mut self,
         key: ConnectionKey,
@@ -763,7 +938,6 @@ impl Condr {
         changed
     }
 
-    /// Stores LSP hover contents for the matching buffer's tooltip.
     pub(in crate::app) fn nvim_hover_answered(
         &mut self,
         key: ConnectionKey,
@@ -789,9 +963,11 @@ impl Condr {
 mod tests {
     use super::{
         LocalSyncQueue, LocalSyncState, NvimEditorState, apply_lines_delta,
-        encode_keystroke_for_nvim,
+        diagnostic_byte_ranges, encode_keystroke_for_nvim,
     };
-    use condr_core::protocol::{EditorLinesDelta, EditorSyncStatus};
+    use condr_core::protocol::{
+        EditorDiagnostic, EditorDiagnosticSeverity, EditorLinesDelta, EditorSyncStatus,
+    };
 
     #[test]
     fn local_sync_queue_coalesces_plain_edits_and_flushes_fifo() {
@@ -852,7 +1028,12 @@ mod tests {
             first_line: 0,
             last_line: 1,
             lines: vec!["old server".into()],
-            sync: EditorSyncStatus { dirty: false, conflicted: false, base_version: 1, disk_version: None },
+            sync: EditorSyncStatus {
+                dirty: false,
+                conflicted: false,
+                base_version: 1,
+                disk_version: None,
+            },
         };
         assert!(!state.apply_update(condr_core::protocol::EditorUpdate::Lines(stale)));
         assert_eq!(state.lines, vec!["local"]);
@@ -863,10 +1044,45 @@ mod tests {
             first_line: 0,
             last_line: 1,
             lines: vec!["localxy".into()],
-            sync: EditorSyncStatus { dirty: false, conflicted: false, base_version: 1, disk_version: None },
+            sync: EditorSyncStatus {
+                dirty: false,
+                conflicted: false,
+                base_version: 1,
+                disk_version: None,
+            },
         };
         assert!(state.apply_update(condr_core::protocol::EditorUpdate::Lines(fresh)));
         assert_eq!(state.lines, vec!["localxy"]);
+    }
+
+    #[test]
+    fn diagnostic_byte_ranges_map_lines_and_clamp_utf8_boundaries() {
+        let text = "fn main() {\n    let x = foo();\n}\n";
+        let diags = vec![
+            EditorDiagnostic {
+                line: 1,
+                end_line: 1,
+                col: 12,
+                end_col: 17,
+                severity: EditorDiagnosticSeverity::Error,
+                message: "cannot find function `foo`".into(),
+                source: "rustc".into(),
+            },
+            EditorDiagnostic {
+                line: 99,
+                end_line: 99,
+                col: 0,
+                end_col: 5,
+                severity: EditorDiagnosticSeverity::Warning,
+                message: "clamped".into(),
+                source: "clippy".into(),
+            },
+        ];
+        let ranges = diagnostic_byte_ranges(text, &diags);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].0.clone()], "foo()");
+        assert_eq!(ranges[0].1, EditorDiagnosticSeverity::Error);
+        assert_eq!(ranges[1].1, EditorDiagnosticSeverity::Warning);
     }
 
     #[test]
@@ -890,7 +1106,12 @@ mod tests {
                 first_line: 1,
                 last_line: 2,
                 lines: vec!["TWO".into(), "three".into()],
-                sync: EditorSyncStatus { dirty: false, conflicted: false, base_version: 1, disk_version: None },
+                sync: EditorSyncStatus {
+                    dirty: false,
+                    conflicted: false,
+                    base_version: 1,
+                    disk_version: None,
+                },
             },
         );
         assert_eq!(lines, vec!["one", "TWO", "three"]);

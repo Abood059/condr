@@ -2,7 +2,7 @@ name: Neovim Embedded Editor CI & Release
 
 on:
   push:
-    branches: [feat/neovim-embedded-editor, feat/neovim-gpui-component]
+    branches: [feat/neovim-embedded-editor, feat/neovim-gpui-component, feat/neovim-lsp-ui]
   workflow_dispatch:
 
 permissions:
@@ -119,7 +119,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${GITHUB_REF_NAME}" = "feat/neovim-gpui-component" ]; then TAG="v0.3.6-neovim-gpui"; else TAG="v0.3.6-neovim"; fi
+          if [ "${GITHUB_REF_NAME}" = "feat/neovim-lsp-ui" ]; then TAG="v0.3.6-neovim-lsp"; elif [ "${GITHUB_REF_NAME}" = "feat/neovim-gpui-component" ]; then TAG="v0.3.6-neovim-gpui"; else TAG="v0.3.6-neovim"; fi
           cat << 'NOTES_EOF' > /tmp/release-notes.md
           Automated build from branch `${GITHUB_REF_NAME}`.
           Includes local-edit-then-sync queue (`LocalSyncQueue`), echo-loop suppression, stale remote delta guard, compact mode/sync/diagnostic header metadata, and coding-agent conflict resolution banner.

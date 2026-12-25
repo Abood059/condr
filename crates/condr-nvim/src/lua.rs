@@ -89,6 +89,42 @@ api.nvim_create_autocmd("DiagnosticChanged", {
   end,
 })
 
+
+local condr_lsp_servers = {
+  rust = { cmd = { "rust-analyzer" }, markers = { "Cargo.toml", ".git" } },
+  typescript = { cmd = { "typescript-language-server", "--stdio" }, markers = { "tsconfig.json", "package.json", ".git" } },
+  typescriptreact = { cmd = { "typescript-language-server", "--stdio" }, markers = { "tsconfig.json", "package.json", ".git" } },
+  javascript = { cmd = { "typescript-language-server", "--stdio" }, markers = { "jsconfig.json", "package.json", ".git" } },
+  javascriptreact = { cmd = { "typescript-language-server", "--stdio" }, markers = { "jsconfig.json", "package.json", ".git" } },
+  python = { cmd = { "pyright-langserver", "--stdio" }, markers = { "pyproject.toml", "setup.py", ".git" } },
+  go = { cmd = { "gopls" }, markers = { "go.mod", ".git" } },
+  c = { cmd = { "clangd" }, markers = { "compile_commands.json", ".git" } },
+  cpp = { cmd = { "clangd" }, markers = { "compile_commands.json", ".git" } },
+  lua = { cmd = { "lua-language-server" }, markers = { ".luarc.json", ".git" } },
+}
+
+function condr.try_start_lsp(bufnr, abs_path)
+  if not vim.lsp or not vim.lsp.start then return end
+  if #vim.lsp.get_clients({ bufnr = bufnr }) > 0 then return end
+  local ft = vim.bo[bufnr].filetype
+  if not ft or ft == "" then return end
+  local spec = condr_lsp_servers[ft]
+  if not spec then return end
+  if vim.fn.executable(spec.cmd[1]) ~= 1 then return end
+  local root_dir = nil
+  if vim.fs and vim.fs.root then
+    root_dir = vim.fs.root(abs_path, spec.markers)
+  end
+  if not root_dir then
+    root_dir = vim.fn.fnamemodify(abs_path, ":h")
+  end
+  vim.lsp.start({
+    name = "condr-" .. spec.cmd[1],
+    cmd = spec.cmd,
+    root_dir = root_dir,
+  }, { bufnr = bufnr })
+end
+
 function condr.open_buffer(abs_path, lines)
   local bufnr = api.nvim_create_buf(true, false)
   api.nvim_set_option_value("swapfile", false, { buf = bufnr })
@@ -102,9 +138,13 @@ function condr.open_buffer(abs_path, lines)
   condr.reloading[bufnr] = nil
 
   api.nvim_set_current_buf(bufnr)
-  -- Trigger filetype detection so LSP clients can attach if configured.
-  pcall(vim.filetype.match, { buf = bufnr })
+  -- Trigger filetype detection and auto-attach an installed LSP server when available.
+  local ok_ft, detected_ft = pcall(vim.filetype.match, { buf = bufnr, filename = abs_path })
+  if ok_ft and type(detected_ft) == "string" and detected_ft ~= "" then
+    pcall(api.nvim_set_option_value, "filetype", detected_ft, { buf = bufnr })
+  end
   condr.buffers[bufnr] = true
+  pcall(condr.try_start_lsp, bufnr, abs_path)
 
   api.nvim_buf_attach(bufnr, false, {
     on_lines = function(_, b, changedtick, firstline, lastline, new_lastline)
