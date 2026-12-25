@@ -100,6 +100,7 @@ impl NvimEditorState {
         }
     }
 
+    #[allow(dead_code)]
     pub(in crate::app) fn conflict_banner_labels(&self) -> Option<(String, String, String)> {
         self.conflict.map(|_| {
             (
@@ -216,22 +217,31 @@ impl Condr {
         workspace_id: WorkspaceId,
         path: RelativePathBuf,
     ) {
-        let Some(connection) = self.connection_mut(key) else {
-            return;
-        };
-        connection
-            .outbox
-            .call(EditorRequest::OpenEditorBuffer(EditorOpenRequest {
-                workspace_id,
-                path,
-            }));
-        if !self.preview_pane.nvim_watches.contains_key(&(key, workspace_id))
-            && let Some(watch_id) = connection
+        let needs_watch = !self
+            .preview_pane
+            .nvim_watches
+            .contains_key(&(key, workspace_id));
+        let watch_id = {
+            let Some(connection) = self.connection_mut(key) else {
+                return;
+            };
+            connection
                 .outbox
-                .call(EditorRequest::WatchEditor(EditorWatchRequest {
+                .call(EditorRequest::OpenEditorBuffer(EditorOpenRequest {
                     workspace_id,
-                }))
-        {
+                    path,
+                }));
+            if needs_watch {
+                connection
+                    .outbox
+                    .call(EditorRequest::WatchEditor(EditorWatchRequest {
+                        workspace_id,
+                    }))
+            } else {
+                None
+            }
+        };
+        if let Some(watch_id) = watch_id {
             self.preview_pane
                 .nvim_watches
                 .insert((key, workspace_id), watch_id);

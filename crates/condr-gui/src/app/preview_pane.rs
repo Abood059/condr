@@ -509,6 +509,7 @@ impl Condr {
                     markdown_scroll: Rc::default(),
                     source: false,
                     marks: Default::default(),
+                    nvim: nvim_mode::NvimEditorState::default(),
                 }
             });
         let Some((generation, answer)) = answer else {
