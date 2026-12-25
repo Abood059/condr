@@ -285,7 +285,64 @@ impl Condr {
             }
             (None, None, FileViewContent::Text, Some(editor)) => {
                 let theme = cx.theme();
-                div()
+                let conflict_banner = editor
+                    .nvim
+                    .conflict_banner_labels()
+                    .zip(editor.nvim.buffer_id)
+                    .map(|((message, reload_label, keep_label), buffer_id)| {
+                        let owner_reload = cx.weak_entity();
+                        let owner_keep = cx.weak_entity();
+                        h_flex()
+                            .debug_selector(|| "file-nvim-conflict-banner".into())
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .bg(theme.warning.opacity(0.14))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(theme.warning)
+                                    .child(message),
+                            )
+                            .child(
+                                Button::new("nvim-conflict-reload")
+                                    .small()
+                                    .label(reload_label)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner_reload.update(cx, |this, cx| {
+                                            this.nvim_resolve_conflict(
+                                                key,
+                                                pane_id,
+                                                workspace_id,
+                                                buffer_id,
+                                                condr_core::protocol::EditorConflictAction::Reload,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("nvim-conflict-keep-mine")
+                                    .small()
+                                    .label(keep_label)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner_keep.update(cx, |this, cx| {
+                                            this.nvim_resolve_conflict(
+                                                key,
+                                                pane_id,
+                                                workspace_id,
+                                                buffer_id,
+                                                condr_core::protocol::EditorConflictAction::KeepMine,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                    });
+                v_flex()
                     .debug_selector(|| "file-body".into())
                     .key_context("CondrPreview")
                     .on_action(cx.listener(move |this, _: &SaveFile, window, cx| {
@@ -299,14 +356,21 @@ impl Condr {
                         theme.highlight_theme.style.editor_background,
                         |this, background| this.bg(background),
                     )
+                    .children(conflict_banner)
                     .child(
-                        Editor::new(&editor.state)
-                            .readonly(editor.version.is_none())
-                            .appearance(false)
-                            .bordered(false)
-                            .font_family(theme.mono_font_family.clone())
-                            .text_size(px(self.code_font_size))
-                            .h(relative(1.)),
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                Editor::new(&editor.state)
+                                    .readonly(editor.version.is_none())
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(self.code_font_size))
+                                    .h(relative(1.)),
+                            ),
                     )
                     .into_any_element()
             }
@@ -405,10 +469,34 @@ impl Condr {
             )
         });
         let muted = theme.muted_foreground;
+        let nvim_meta = editor.and_then(|editor| {
+            if !editor.nvim.available {
+                return None;
+            }
+            let (errors, warnings) = editor.nvim.diagnostic_counts();
+            let diag = (errors > 0 || warnings > 0).then(|| format!("E:{errors} W:{warnings}"));
+            let sync = editor.nvim.sync_status_label();
+            let sync_warning = matches!(
+                editor.nvim.sync_state(),
+                nvim_mode::LocalSyncState::Offline { .. }
+                    | nvim_mode::LocalSyncState::Pending { .. }
+            );
+            Some((editor.nvim.mode_label(), sync, sync_warning, diag))
+        });
         viewer_header("file-header", path, entry.map(|entry| entry.status), cx)
             .when_some(note, |this, (note, warning)| {
                 let color = if warning { theme.warning } else { muted };
                 this.child(header_meta("file-note", t!(note), color))
+            })
+            .when_some(nvim_meta, |this, (mode, sync, sync_warning, diag)| {
+                this.child(header_meta("file-nvim-mode", mode, muted))
+                    .when_some(sync, |this, label| {
+                        let color = if sync_warning { theme.warning } else { muted };
+                        this.child(header_meta("file-nvim-sync", label, color))
+                    })
+                    .when_some(diag, |this, label| {
+                        this.child(header_meta("file-nvim-diag", label, theme.warning))
+                    })
             })
             .when_some(summary, |this, summary| {
                 this.child(header_meta("file-image-summary", summary, muted))
@@ -666,6 +754,9 @@ impl Condr {
         let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id)) else {
             return;
         };
+        if editor.nvim.is_suppressing_echo() {
+            return;
+        }
         let dirty =
             editor.version.is_some() && editor.state.read(cx).value().as_ref() != editor.base_text;
         if dirty != editor.dirty {

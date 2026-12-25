@@ -15,3 +15,15 @@ preview:
   nvim_conflict_keep_mine:
     en: Keep mine and overwrite
     zh-CN: 保留我的版本并覆盖
+  nvim_sync_synced:
+    en: Synced
+    zh-CN: 已同步
+  nvim_sync_syncing:
+    en: Syncing
+    zh-CN: 同步中
+  nvim_sync_pending:
+    en: Pending sync
+    zh-CN: 等待同步
+  nvim_sync_offline:
+    en: Offline — edits queued locally
+    zh-CN: 离线 — 修改已在本地排队
