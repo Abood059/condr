@@ -100,6 +100,16 @@ impl NvimEditorState {
         }
     }
 
+    pub(in crate::app) fn conflict_banner_labels(&self) -> Option<(String, String, String)> {
+        self.conflict.map(|_| {
+            (
+                rust_i18n::t!("preview.nvim_conflict_banner").into_owned(),
+                rust_i18n::t!("preview.nvim_conflict_reload").into_owned(),
+                rust_i18n::t!("preview.nvim_conflict_keep_mine").into_owned(),
+            )
+        })
+    }
+
     pub(in crate::app) fn diagnostic_counts(&self) -> (usize, usize) {
         let mut errors = 0;
         let mut warnings = 0;

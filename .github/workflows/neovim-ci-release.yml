@@ -1,0 +1,140 @@
+name: Neovim Embedded Editor CI & Release
+
+on:
+  push:
+    branches: [feat/neovim-embedded-editor]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: neovim-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CONDR_BUILD_COMMIT: ${{ github.sha }}
+
+jobs:
+  test:
+    name: Test workspace (Ubuntu + Neovim)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libfreetype6-dev libxcb1-dev libxkbcommon-x11-dev libwayland-dev libssl-dev libvulkan1
+
+      - name: Install Neovim (>= 0.10)
+        run: |
+          curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz -o /tmp/nvim.tar.gz
+          sudo tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz
+          rm -f /tmp/nvim.tar.gz
+          nvim --version | head -n 3
+
+      - name: Install Zig for libghostty-vt
+        uses: ./.github/actions/zig
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test condr-nvim (unit + live headless Neovim integration)
+        run: cargo test -p condr-nvim --no-fail-fast
+
+      - name: Test condr-core
+        run: cargo test -p condr-core --no-fail-fast
+
+      - name: Test condr-server
+        run: cargo test -p condr-server --no-fail-fast
+
+      - name: Test condr-gui
+        run: cargo test -p condr-gui --features condr-gui/test-support --no-fail-fast
+
+  build-and-release:
+    name: Build Linux Release & Publish
+    needs: test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GUI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libfreetype6-dev libxcb1-dev libxkbcommon-x11-dev libwayland-dev libssl-dev libvulkan1 patchelf desktop-file-utils
+
+      - name: Install Neovim (>= 0.10)
+        run: |
+          curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz -o /tmp/nvim.tar.gz
+          sudo tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz
+          rm -f /tmp/nvim.tar.gz
+          nvim --version | head -n 1
+
+      - name: Install Zig for libghostty-vt
+        uses: ./.github/actions/zig
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (condr-gui & condr-server)
+        run: cargo build --release -p condr-gui -p condr-server
+
+      - name: Smoke test binaries
+        run: |
+          target/release/condr --version
+          target/release/condr server --help
+
+      - name: Install AppImage tooling
+        run: |
+          curl --fail --location --retry 3 \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+            --output appimagetool
+          curl --fail --location --retry 3 \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage" \
+            --output linuxdeploy
+          chmod +x appimagetool linuxdeploy
+
+      - name: Package Linux artifacts
+        env:
+          CONDR_COMMIT: ${{ github.sha }}
+          CONDR_ARCH: x86_64
+          CONDR_RELEASE: '0'
+          APPIMAGE_TOOL: ${{ github.workspace }}/appimagetool
+          LINUXDEPLOY_TOOL: ${{ github.workspace }}/linuxdeploy
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          script/package-linux.sh
+          (cd dist && sha256sum *.tar.gz *.AppImage > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v0.3.6-neovim"
+          NOTES="Automated build from branch \`feat/neovim-embedded-editor\` (commit \`${GITHUB_SHA::8}\`).
+
+Includes:
+- Embedded headless Neovim engine (\`condr-nvim\`) with pure-Rust async MessagePack-RPC 2.0
+- Optimistic versioned buffer synchronization (\`buftype=acwrite\`) and coding-agent conflict detection/resolution
+- \`EditorService\` protobuf protocol in \`condr-core\` & \`condr-server\`
+- Native GPUI Neovim editor integration in \`condr-gui\`"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes "$NOTES" --target "${{ github.sha }}"
+          else
+            gh release create "$TAG" dist/* \
+              --prerelease \
+              --target "${{ github.sha }}" \
+              --title "Condr v0.3.6 + Embedded Neovim (Linux x86_64)" \
+              --notes "$NOTES"
+          fi
