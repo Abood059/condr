@@ -3,6 +3,7 @@
 //! and reconciles external coding-agent file modifications from the workspace watcher.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -58,7 +59,7 @@ impl EditorSessions {
 
     pub(super) fn take_watch(&mut self, client_id: u64, id: u64) -> Option<Watch<EditorUpdate>> {
         let list = self.watches.get_mut(&client_id)?;
-        let pos = list.iter().position(|(_, watch)| watch.id() == id)?;
+        let pos = list.iter().position(|(_, watch)| watch.id() == Some(id))?;
         let (_, watch) = list.remove(pos);
         if list.is_empty() {
             self.watches.remove(&client_id);
