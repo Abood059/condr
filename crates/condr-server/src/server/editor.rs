@@ -73,7 +73,7 @@ impl EditorSessions {
 
     fn publish_update(&mut self, workspace_id: WorkspaceId, update: EditorUpdate) {
         self.watches.retain(|_, list| {
-            list.retain_mut(|(ws, watch)| *ws != workspace_id || watch.send(update.clone()));
+            list.retain_mut(|(ws, watch)| *ws != workspace_id || (!watch.send(update.clone()) && watch.is_open()));
             !list.is_empty()
         });
     }
@@ -420,7 +420,7 @@ fn watch_editor(
         .entry(requester.client_id)
         .or_default()
         .push((request.workspace_id, watch));
-    true
+    false
 }
 
 fn perform_condr_write(

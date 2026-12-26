@@ -842,8 +842,8 @@ impl Condr {
                     if *conn == key && editor.workspace_id == workspace_id {
                         editor.nvim.begin_remote_apply();
                         editor.nvim.apply_snapshot(snap.clone());
-                        editor.dirty = editor.nvim.dirty;
-                        editor.disk_changed = editor.nvim.conflict.is_some();
+                        editor.dirty |= editor.nvim.dirty;
+                        editor.disk_changed |= editor.nvim.conflict.is_some();
                         editor.nvim.sync_diagnostic_marks(&editor.state, cx);
                         editor.nvim.end_remote_apply();
                         if editor.nvim.sync_queue.has_unsynced()
