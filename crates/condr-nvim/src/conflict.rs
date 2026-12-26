@@ -51,8 +51,6 @@ pub enum ConflictResolution {
     KeepMineOverwrite,
 }
 
-/// Tracks version, dirty state, self-writes, and conflict state for one open buffer.
-#[derive(Clone, Debug)]
 /// Returns `true` when `text` uses `\r\n` exclusively as its line terminator.
 pub fn crlf_only(text: &str) -> bool {
     let crlf = text.matches("\r\n").count();
@@ -68,6 +66,8 @@ pub fn join_lines(lines: &[String], crlf: bool) -> String {
     }
 }
 
+/// Tracks version, dirty state, self-writes, and conflict state for one open buffer.
+#[derive(Clone, Debug)]
 pub struct BufferSyncTracker {
     pub path: RelativePathBuf,
     pub base_version: u64,
