@@ -2,7 +2,7 @@ name: Neovim Embedded Editor CI & Release
 
 on:
   push:
-    branches: [feat/neovim-embedded-editor, feat/neovim-gpui-component, feat/neovim-lsp-ui]
+    branches: [feat/neovim-embedded-editor, feat/neovim-gpui-component, feat/neovim-lsp-ui, fix/neovim-remediation]
   workflow_dispatch:
 
 permissions:
