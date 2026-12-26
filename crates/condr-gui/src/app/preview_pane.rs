@@ -48,6 +48,21 @@ impl PreviewPaneState {
         self.editors.values().any(|editor| editor.dirty)
     }
 
+    /// Returns `(workspace_id, buffer_id)` for Preview Panes on `key` that `session` dropped.
+    pub(super) fn closed_nvim_buffers(
+        &self,
+        key: ConnectionKey,
+        session: Option<&Session>,
+    ) -> Vec<(WorkspaceId, i64)> {
+        self.editors
+            .iter()
+            .filter(|((connection, id), _)| {
+                *connection == key && !viewer_is(session, *id, ViewerKind::File)
+            })
+            .filter_map(|(_, editor)| Some((editor.workspace_id, editor.nvim.buffer_id?)))
+            .collect()
+    }
+
     /// Forgets what `key`'s closed Workspaces and Panes left behind; `None` is a connection
     /// gone, which leaves nothing of `key`. Hands back the images it dropped, for
     /// `release_images` to free from the atlas.
@@ -353,7 +368,7 @@ impl Condr {
                         .max_w(px(460.0))
                         .p_2()
                         .gap_1()
-                        .bg(theme.background)
+                        .bg(theme.popover)
                         .border_1()
                         .border_color(theme.border)
                         .rounded(theme.radius)
@@ -454,7 +469,7 @@ impl Condr {
                         .w(px(360.0))
                         .p_2()
                         .gap_1()
-                        .bg(theme.background)
+                        .bg(theme.popover)
                         .border_1()
                         .border_color(theme.border)
                         .rounded(theme.radius)
@@ -577,6 +592,8 @@ impl Condr {
                     .on_action(cx.listener(move |this, _: &DismissEditorOverlay, _, cx| {
                         if this.nvim_dismiss_overlays(key, pane_id) {
                             cx.notify();
+                        } else {
+                            cx.propagate();
                         }
                     }))
                     .flex_1()
@@ -688,6 +705,7 @@ impl Condr {
                             editor.source = source;
                             // Rendered draws the Editor's text, saved or not (ADR 0045).
                             // Not only while `dirty`: a save or an undo clears that.
+                            let mut lazy_open_nvim = false;
                             if !source {
                                 let text = editor.state.read(cx).value();
                                 if editor.markdown.is_some() {
@@ -696,6 +714,16 @@ impl Condr {
                                     let image = (key, workspace_id, toggle_path.clone());
                                     this.feed_editor_svg(image, text.to_string(), cx);
                                 }
+                            } else if editor.nvim.buffer_id.is_none()
+                                && editor.content == FileViewContent::Text
+                                && editor.version.is_some()
+                            {
+                                lazy_open_nvim = true;
+                            }
+                            if !source {
+                                this.nvim_dismiss_overlays(key, pane_id);
+                            } else if lazy_open_nvim {
+                                this.nvim_open_buffer(key, workspace_id, toggle_path.clone());
                             }
                             cx.notify();
                         }
@@ -704,12 +732,14 @@ impl Condr {
             )
         });
         let muted = theme.muted_foreground;
-        let nvim_meta = editor.and_then(|editor| {
+        let in_source_mode = rendering.is_none() || source;
+        let nvim_meta = editor.filter(|_| in_source_mode).and_then(|editor| {
             if !editor.nvim.available {
                 return None;
             }
             let (errors, warnings) = editor.nvim.diagnostic_counts();
-            let diag = (errors > 0 || warnings > 0).then(|| format!("E:{errors} W:{warnings}"));
+            let diag = (errors > 0 || warnings > 0)
+                .then(|| (format!("E:{errors} W:{warnings}"), errors > 0));
             let sync = editor.nvim.sync_status_label();
             let sync_warning = matches!(
                 editor.nvim.sync_state(),
@@ -729,8 +759,9 @@ impl Condr {
                         let color = if sync_warning { theme.warning } else { muted };
                         this.child(header_meta("file-nvim-sync", label, color))
                     })
-                    .when_some(diag, |this, label| {
-                        this.child(header_meta("file-nvim-diag", label, theme.warning))
+                    .when_some(diag, |this, (label, has_errors)| {
+                        let color = if has_errors { theme.danger } else { theme.warning };
+                        this.child(header_meta("file-nvim-diag", label, color))
                     })
             })
             .when_some(summary, |this, summary| {
@@ -927,7 +958,10 @@ impl Condr {
                 )
             })
             .flatten();
+        let mut close_old_nvim = None;
         if !same_file {
+            close_old_nvim = editor.nvim.buffer_id.take();
+            editor.nvim.reset(&editor.state, cx);
             editor.source = false;
             let shown = (key, workspace_id, shown_path.clone());
             release_images(self.preview_pane.images.retain_shown(&shown), cx);
@@ -952,7 +986,9 @@ impl Condr {
                 .images
                 .want((key, workspace_id, shown_path.clone()));
         }
-        let open_nvim = !same_file && content == FileViewContent::Text && version.is_some();
+        let in_source_mode = rendering.is_none() || editor.source;
+        let open_nvim =
+            !same_file && content == FileViewContent::Text && version.is_some() && in_source_mode;
         editor.content = content;
         let language = language_for(&shown_path);
         editor.state.update(cx, |state, cx| {
@@ -982,6 +1018,9 @@ impl Condr {
         });
         // `set_value` emits no change event.
         self.schedule_change_marks(key, pane_id, cx);
+        if let Some(old_buffer_id) = close_old_nvim {
+            self.nvim_close_buffer(key, workspace_id, old_buffer_id);
+        }
         if open_nvim {
             self.nvim_open_buffer(key, workspace_id, shown_path);
         }

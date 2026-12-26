@@ -385,6 +385,7 @@ impl Condr {
         let dropped = self.drop_pending_layouts(key);
         clear_pending_sizes_for_bootstrap(&mut self.pending_sizes, key);
         self.forget_file_saves(key);
+        self.nvim_connection_offline(key);
         self.forget_repository_saves(key);
         dropped
     }
@@ -552,6 +553,7 @@ impl Condr {
         fresh_connection: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.nvim_connection_online(key);
         // The Pane in front of the user is being looked at: its Done is seen.
         if let Some((focused_key, pane_id)) = self.terminal_input.focused
             && focused_key == key

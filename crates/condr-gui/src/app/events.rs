@@ -165,15 +165,36 @@ impl Condr {
                 }
             }
             Answer::OpenEditorBuffer { request, outcome, .. } => IncomingEffect {
-                notify: self.nvim_snapshot_answered(key, request.workspace_id, outcome, cx),
+                notify: self.nvim_snapshot_answered(
+                    key,
+                    request.workspace_id,
+                    outcome,
+                    false,
+                    false,
+                    cx,
+                ),
                 ..IncomingEffect::default()
             },
             Answer::SendEditorKeys { request, outcome, .. } => IncomingEffect {
-                notify: self.nvim_snapshot_answered(key, request.workspace_id, outcome, cx),
+                notify: self.nvim_snapshot_answered(
+                    key,
+                    request.workspace_id,
+                    outcome,
+                    true,
+                    false,
+                    cx,
+                ),
                 ..IncomingEffect::default()
             },
             Answer::ResolveEditorConflict { request, outcome, .. } => IncomingEffect {
-                notify: self.nvim_snapshot_answered(key, request.workspace_id, outcome, cx),
+                notify: self.nvim_snapshot_answered(
+                    key,
+                    request.workspace_id,
+                    outcome,
+                    false,
+                    request.action == condr_core::protocol::EditorConflictAction::ReloadFromDisk,
+                    cx,
+                ),
                 ..IncomingEffect::default()
             },
             Answer::SaveEditorBuffer { request, outcome, .. } => IncomingEffect {

@@ -269,6 +269,9 @@ impl Condr {
         let tabs: Vec<_> = self.preview_pane.editors.keys().copied().collect();
         for (key, pane_id) in tabs {
             self.schedule_change_marks(key, pane_id, cx);
+            if let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id)) {
+                editor.nvim.sync_diagnostic_marks(&editor.state, cx);
+            }
         }
     }
 }

@@ -127,7 +127,6 @@ impl LocalSyncQueue {
     }
 
     /// Marks the connection online so queued edits can flush immediately.
-    #[allow(dead_code)]
     pub(in crate::app) fn mark_online(&mut self) {
         self.offline = false;
     }
@@ -167,11 +166,10 @@ impl LocalSyncQueue {
     }
 
     /// Whether a remote delta with `remote_revision` should be applied right now.
-    pub(in crate::app) fn should_apply_remote_delta(&self, remote_revision: u64) -> bool {
-        if !self.has_unsynced() {
-            return true;
-        }
-        remote_revision > self.local_revision
+    /// Client `local_revision` and Neovim `on_lines` revision live in separate spaces, so
+    /// remote deltas are held back whenever local key batches are still unsynced.
+    pub(in crate::app) fn should_apply_remote_delta(&self, _remote_revision: u64) -> bool {
+        !self.has_unsynced()
     }
 }
 
@@ -359,15 +357,37 @@ impl NvimEditorState {
         self.sync_queue.state(self.conflict.is_some())
     }
 
+    /// Resets per-file Neovim state when the Preview Pane switches to a different file.
+    pub(in crate::app) fn reset(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        self.buffer_id = None;
+        self.available = false;
+        self.revision = 0;
+        self.mode = EditorModeKind::default();
+        self.cursor_line = 0;
+        self.cursor_col = 0;
+        self.dirty = false;
+        self.conflict = None;
+        self.lines.clear();
+        self.diagnostics.clear();
+        self.completions.clear();
+        self.completion_selected = 0;
+        self.hover = None;
+        self.sync_queue.clear(0);
+        self.suppress_echo = false;
+        self.diagnostic_marks.apply(state, &[], cx);
+    }
+
     /// Paints current LSP diagnostics into `EditorState`'s gutter and right overview ruler.
     pub(in crate::app) fn sync_diagnostic_marks(&mut self, state: &Entity<EditorState>, cx: &mut App) {
         self.diagnostic_marks.apply(state, &self.diagnostics, cx);
     }
 
-    pub(in crate::app) fn apply_snapshot(&mut self, snap: EditorBufferSnapshot) {
+    pub(in crate::app) fn apply_snapshot(&mut self, snap: EditorBufferSnapshot, is_key_ack: bool) {
         self.available = true;
         self.buffer_id = Some(snap.buffer_id);
-        self.sync_queue.ack_in_flight(snap.revision);
+        if is_key_ack {
+            self.sync_queue.ack_in_flight(snap.revision);
+        }
         if self.sync_queue.should_apply_remote_delta(snap.revision) {
             self.revision = snap.revision;
             self.lines = snap.lines;
@@ -603,6 +623,7 @@ impl Condr {
         }
     }
 
+    #[allow(dead_code)]
     pub(in crate::app) fn nvim_queue_local_keys(
         &mut self,
         key: ConnectionKey,
@@ -652,7 +673,26 @@ impl Condr {
             }));
     }
 
+    pub(in crate::app) fn nvim_close_buffer(
+        &mut self,
+        key: ConnectionKey,
+        workspace_id: WorkspaceId,
+        buffer_id: i64,
+    ) {
+        if let Some(connection) = self.connection_mut(key) {
+            connection
+                .outbox
+                .call(EditorRequest::CloseEditorBuffer(EditorBufferRef {
+                    workspace_id,
+                    buffer_id,
+                }));
+        }
+    }
+
     pub(in crate::app) fn nvim_connection_offline(&mut self, key: ConnectionKey) {
+        self.preview_pane
+            .nvim_watches
+            .retain(|(conn, _), _| *conn != key);
         for ((conn, _), editor) in &mut self.preview_pane.editors {
             if *conn == key && editor.nvim.available {
                 editor.nvim.sync_queue.mark_offline();
@@ -660,22 +700,29 @@ impl Condr {
         }
     }
 
-    #[allow(dead_code)]
     pub(in crate::app) fn nvim_connection_online(&mut self, key: ConnectionKey) {
-        let to_flush: Vec<(PaneId, WorkspaceId, i64)> = self
-            .preview_pane
-            .editors
-            .iter_mut()
-            .filter_map(|((conn, pane_id), editor)| {
-                if *conn == key && editor.nvim.available {
-                    editor.nvim.sync_queue.mark_online();
-                    let buffer_id = editor.nvim.buffer_id?;
-                    Some((*pane_id, editor.workspace_id, buffer_id))
-                } else {
-                    None
+        let mut to_reopen: Vec<(WorkspaceId, RelativePathBuf)> = Vec::new();
+        let mut to_flush: Vec<(PaneId, WorkspaceId, i64)> = Vec::new();
+        for ((conn, pane_id), editor) in &mut self.preview_pane.editors {
+            if *conn != key {
+                continue;
+            }
+            if editor.nvim.available {
+                editor.nvim.sync_queue.mark_online();
+                if let Some((path, _)) = &editor.shown
+                    && editor.content == FileViewContent::Text
+                    && editor.version.is_some()
+                    && (rendering_for(path).is_none() || editor.source)
+                {
+                    to_reopen.push((editor.workspace_id, path.clone()));
+                } else if let Some(buffer_id) = editor.nvim.buffer_id {
+                    to_flush.push((*pane_id, editor.workspace_id, buffer_id));
                 }
-            })
-            .collect();
+            }
+        }
+        for (workspace_id, path) in to_reopen {
+            self.nvim_open_buffer(key, workspace_id, path);
+        }
         for (pane_id, workspace_id, buffer_id) in to_flush {
             self.nvim_flush_pending_sync(key, pane_id, workspace_id, buffer_id);
         }
@@ -787,28 +834,29 @@ impl Condr {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let insert_text = {
-            let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id)) else {
-                return;
-            };
-            let Some(item) = editor.nvim.completions.get(index) else {
-                return;
-            };
-            let text = if item.insert_text.is_empty() {
-                item.label.clone()
-            } else {
-                item.insert_text.clone()
-            };
-            editor.nvim.completions.clear();
-            editor.nvim.completion_selected = 0;
-            editor.nvim.begin_remote_apply();
-            editor.state.update(cx, |state, cx| {
-                state.insert(&text, window, cx);
-            });
-            editor.nvim.end_remote_apply();
-            text
+        let Some(editor) = self.preview_pane.editors.get_mut(&(key, pane_id)) else {
+            return;
         };
-        self.nvim_queue_local_keys(key, pane_id, insert_text);
+        let Some(item) = editor.nvim.completions.get(index) else {
+            return;
+        };
+        let text = if item.insert_text.is_empty() {
+            item.label.clone()
+        } else {
+            item.insert_text.clone()
+        };
+        editor.nvim.completions.clear();
+        editor.nvim.completion_selected = 0;
+        editor.nvim.begin_remote_apply();
+        editor.state.update(cx, |state, cx| {
+            state.insert(&text, window, cx);
+        });
+        editor.nvim.end_remote_apply();
+        let dirty =
+            editor.version.is_some() && editor.state.read(cx).value().as_ref() != editor.base_text;
+        editor.dirty = dirty;
+        editor.nvim.dirty |= dirty;
+        self.schedule_change_marks(key, pane_id, cx);
         cx.notify();
     }
 
@@ -832,18 +880,33 @@ impl Condr {
         key: ConnectionKey,
         workspace_id: WorkspaceId,
         outcome: Result<EditorBufferSnapshot, Failure>,
+        is_key_ack: bool,
+        reloaded_from_disk: bool,
         cx: &mut App,
     ) -> bool {
         match outcome {
             Ok(snap) => {
                 let mut updated = false;
                 let mut to_flush = Vec::new();
+                let mut to_reload_files = Vec::new();
                 for ((conn, pane_id), editor) in &mut self.preview_pane.editors {
-                    if *conn == key && editor.workspace_id == workspace_id {
+                    let matches_pane = editor.nvim.buffer_id == Some(snap.buffer_id)
+                        || editor.shown.as_ref().is_some_and(|(p, _)| *p == snap.path);
+                    if *conn == key && editor.workspace_id == workspace_id && matches_pane {
                         editor.nvim.begin_remote_apply();
-                        editor.nvim.apply_snapshot(snap.clone());
-                        editor.dirty |= editor.nvim.dirty;
-                        editor.disk_changed |= editor.nvim.conflict.is_some();
+                        editor.nvim.apply_snapshot(snap.clone(), is_key_ack);
+                        if reloaded_from_disk {
+                            editor.dirty = false;
+                            editor.disk_changed = false;
+                            editor.version = None;
+                            editor.shown = Some((snap.path.clone(), 0));
+                            to_reload_files.push(snap.path.clone());
+                        } else {
+                            let local_dirty = editor.version.is_some()
+                                && editor.state.read(cx).value().as_ref() != editor.base_text;
+                            editor.dirty = editor.nvim.dirty || local_dirty;
+                            editor.disk_changed = editor.nvim.conflict.is_some();
+                        }
                         editor.nvim.sync_diagnostic_marks(&editor.state, cx);
                         editor.nvim.end_remote_apply();
                         if editor.nvim.sync_queue.has_unsynced()
@@ -853,6 +916,9 @@ impl Condr {
                         }
                         updated = true;
                     }
+                }
+                for path in to_reload_files {
+                    self.request_file(key, workspace_id, path);
                 }
                 for (pane_id, buffer_id) in to_flush {
                     self.nvim_flush_pending_sync(key, pane_id, workspace_id, buffer_id);
@@ -931,13 +997,28 @@ impl Condr {
             return false;
         };
         let is_diag = matches!(update, EditorUpdate::Diagnostics(_));
+        let reloaded_path = match &update {
+            EditorUpdate::Reloaded(reloaded) => Some(reloaded.path.clone()),
+            _ => None,
+        };
         let mut changed = false;
+        let mut to_reload_files = Vec::new();
         for ((conn, _), editor) in &mut self.preview_pane.editors {
             if *conn == key && editor.workspace_id == workspace_id {
                 editor.nvim.begin_remote_apply();
                 if editor.nvim.apply_update(update.clone()) {
-                    editor.dirty |= editor.nvim.dirty;
-                    editor.disk_changed |= editor.nvim.conflict.is_some();
+                    if let Some(path) = &reloaded_path {
+                        editor.dirty = false;
+                        editor.disk_changed = false;
+                        editor.version = None;
+                        editor.shown = Some((path.clone(), 0));
+                        to_reload_files.push(path.clone());
+                    } else {
+                        let local_dirty = editor.version.is_some()
+                            && editor.state.read(cx).value().as_ref() != editor.base_text;
+                        editor.dirty = editor.nvim.dirty || local_dirty;
+                        editor.disk_changed = editor.nvim.conflict.is_some();
+                    }
                     if is_diag {
                         editor.nvim.sync_diagnostic_marks(&editor.state, cx);
                     }
@@ -945,6 +1026,9 @@ impl Condr {
                 }
                 editor.nvim.end_remote_apply();
             }
+        }
+        for path in to_reload_files {
+            self.request_file(key, workspace_id, path);
         }
         changed
     }
@@ -1070,12 +1154,13 @@ mod tests {
         assert!(!state.apply_update(condr_core::protocol::EditorUpdate::Lines(stale)));
         assert_eq!(state.lines, vec!["local"]);
 
-        let fresh = EditorLinesDelta {
+        // Even a higher server revision is held back while local edits remain unsynced.
+        let while_unsynced = EditorLinesDelta {
             buffer_id: 1,
             revision: 5,
             first_line: 0,
             last_line: 1,
-            lines: vec!["localxy".into()],
+            lines: vec!["server-ahead".into()],
             sync: EditorSyncStatus {
                 dirty: false,
                 conflicted: false,
@@ -1083,8 +1168,56 @@ mod tests {
                 disk_version: None,
             },
         };
-        assert!(state.apply_update(condr_core::protocol::EditorUpdate::Lines(fresh)));
-        assert_eq!(state.lines, vec!["localxy"]);
+        assert!(!state.apply_update(condr_core::protocol::EditorUpdate::Lines(
+            while_unsynced.clone()
+        )));
+        assert_eq!(state.lines, vec!["local"]);
+
+        // Once the queued batch is sent and acknowledged, remote deltas apply cleanly.
+        let batch = state.sync_queue.next_to_send().expect("queued batch");
+        assert_eq!(batch.keys, "xy");
+        state.sync_queue.ack_in_flight(5);
+        assert!(state.apply_update(condr_core::protocol::EditorUpdate::Lines(while_unsynced)));
+        assert_eq!(state.lines, vec!["server-ahead"]);
+    }
+
+    #[test]
+    fn non_key_snapshot_does_not_ack_in_flight_key_batch() {
+        let mut state = NvimEditorState {
+            available: true,
+            buffer_id: Some(1),
+            lines: vec!["local".into()],
+            ..Default::default()
+        };
+        state.sync_queue.enqueue("a".into());
+        let _in_flight = state.sync_queue.next_to_send().expect("in-flight batch");
+
+        let snap = condr_core::protocol::EditorBufferSnapshot {
+            buffer_id: 1,
+            path: "src/main.rs".into(),
+            revision: 2,
+            lines: vec!["server".into()],
+            mode: condr_core::protocol::EditorModeKind::Normal,
+            cursor_line: 0,
+            cursor_col: 0,
+            sync: EditorSyncStatus {
+                dirty: false,
+                conflicted: false,
+                base_version: 1,
+                disk_version: None,
+            },
+            diagnostics: Vec::new(),
+        };
+        state.apply_snapshot(snap.clone(), false);
+        assert!(
+            state.sync_queue.has_unsynced(),
+            "non-key snapshot must not drop in-flight key batch"
+        );
+        assert_eq!(state.lines, vec!["local"]);
+
+        state.apply_snapshot(snap, true);
+        assert!(!state.sync_queue.has_unsynced());
+        assert_eq!(state.lines, vec!["server"]);
     }
 
     #[test]

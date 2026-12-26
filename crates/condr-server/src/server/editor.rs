@@ -19,7 +19,7 @@ use condr_core::protocol::{
 use condr_core::{FileContent, FileMutation, FileMutationResult, WorkspaceId};
 use condr_nvim::{
     BufferId, BufferSnapshot, BufferSyncState, ConflictResolution, Diagnostic, DiagnosticSeverity,
-    EditorEvent, EditorMode, NvimBridge, NvimConfig, NvimError, SaveOutcome,
+    EditorEvent, EditorMode, NvimBridge, NvimConfig, NvimError, RpcError, SaveOutcome,
 };
 use relative_path::RelativePath;
 
@@ -30,6 +30,7 @@ use super::*;
 pub(super) struct EditorSessions {
     runtime: Option<tokio::runtime::Runtime>,
     bridges: HashMap<WorkspaceId, Arc<NvimBridge>>,
+    disk_sync_locks: HashMap<WorkspaceId, Arc<tokio::sync::Mutex<()>>>,
     watches: HashMap<u64, Vec<(WorkspaceId, Watch<EditorUpdate>)>>,
 }
 
@@ -38,6 +39,7 @@ impl Default for EditorSessions {
         Self {
             runtime: None,
             bridges: HashMap::new(),
+            disk_sync_locks: HashMap::new(),
             watches: HashMap::new(),
         }
     }
@@ -71,6 +73,48 @@ impl EditorSessions {
         self.watches.remove(&client_id);
     }
 
+    pub(super) fn retain_workspaces(&mut self, session: &condr_core::Session) {
+        let mut dropped = Vec::new();
+        self.bridges.retain(|ws, bridge| {
+            if session.workspace(*ws).is_some() {
+                true
+            } else {
+                dropped.push(Arc::clone(bridge));
+                false
+            }
+        });
+        self.disk_sync_locks
+            .retain(|ws, _| session.workspace(*ws).is_some());
+        if !dropped.is_empty()
+            && let Some(rt) = &self.runtime
+        {
+            let handle = rt.handle().clone();
+            for bridge in dropped {
+                handle.spawn(async move {
+                    bridge.shutdown().await;
+                });
+            }
+        }
+    }
+
+    fn evict_bridge_if_same(&mut self, workspace_id: WorkspaceId, bridge: &Arc<NvimBridge>) {
+        if self
+            .bridges
+            .get(&workspace_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, bridge))
+        {
+            self.bridges.remove(&workspace_id);
+            self.disk_sync_locks.remove(&workspace_id);
+        }
+    }
+
+    fn disk_sync_lock(&mut self, workspace_id: WorkspaceId) -> Arc<tokio::sync::Mutex<()>> {
+        self.disk_sync_locks
+            .entry(workspace_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     fn publish_update(&mut self, workspace_id: WorkspaceId, update: EditorUpdate) {
         self.watches.retain(|_, list| {
             list.retain_mut(|(ws, watch)| *ws != workspace_id || (!watch.send(update.clone()) && watch.is_open()));
@@ -100,11 +144,26 @@ pub(super) fn serve(requester: &Requester, call: EditorCall) -> bool {
 /// Called by the Workspace file watcher (`workspace_git.rs`) whenever files on disk change.
 /// Checks every open Neovim buffer in `workspace_id` and silently reloads clean buffers or
 /// flags conflicts on dirty buffers.
+fn evict_if_closed(
+    state: &Arc<Mutex<RuntimeState>>,
+    workspace_id: WorkspaceId,
+    bridge: &Arc<NvimBridge>,
+    err: &NvimError,
+) {
+    if matches!(err, NvimError::Rpc(RpcError::Closed)) {
+        state
+            .lock()
+            .or_abort()
+            .editors
+            .evict_bridge_if_same(workspace_id, bridge);
+    }
+}
+
 pub(super) fn notify_workspace_files_changed(
     state: &Arc<Mutex<RuntimeState>>,
     workspace_id: WorkspaceId,
 ) {
-    let (handle, bridge, root) = {
+    let (handle, bridge, root, sync_lock) = {
         let mut st = state.lock().or_abort();
         let Some(bridge) = st.editors.bridges.get(&workspace_id).cloned() else {
             return;
@@ -115,26 +174,26 @@ pub(super) fn notify_workspace_files_changed(
         let Ok(handle) = st.editors.runtime_handle() else {
             return;
         };
-        (handle, bridge, root)
+        let sync_lock = st.editors.disk_sync_lock(workspace_id);
+        (handle, bridge, root, sync_lock)
     };
+    let shared_state = Arc::clone(state);
 
     handle.spawn(async move {
+        let _guard = sync_lock.lock().await;
         let paths = bridge.open_paths().await;
         for path in paths {
-            match condr_core::read_file(&root, &path) {
-                Ok(FileContent::Text {
-                    text,
-                    version: Some(disk_version),
-                    ..
-                }) => {
-                    if let Err(err) = bridge
-                        .on_external_disk_change(&path, disk_version, &text)
-                        .await
-                    {
-                        tracing::debug!("editor external change sync failed for {path}: {err}");
-                    }
-                }
-                _ => {}
+            if let Ok(FileContent::Text {
+                text,
+                version: Some(disk_version),
+                ..
+            }) = condr_core::read_file(&root, &path)
+                && let Err(err) = bridge
+                    .on_external_disk_change(&path, disk_version, &text)
+                    .await
+            {
+                evict_if_closed(&shared_state, workspace_id, &bridge, &err);
+                tracing::debug!("editor external change sync failed for {path}: {err}");
             }
         }
     });
@@ -167,19 +226,26 @@ fn ensure_bridge(
     let forward_bridge = Arc::clone(&bridge);
     let forward_root = root.clone();
     handle.spawn(async move {
-        while let Ok(event) = rx.recv().await {
-            match event {
-                EditorEvent::WriteRequested { buffer_id, .. } => {
+        loop {
+            match rx.recv().await {
+                Ok(EditorEvent::WriteRequested { buffer_id, .. }) => {
                     // User ran `:w` in Neovim: route through optimistic Condr save.
                     let st_for_save = Arc::clone(&shared_state);
                     let root_for_save = forward_root.clone();
                     let _ = forward_bridge
                         .save_buffer(buffer_id, false, |path, text, base| {
-                            perform_condr_write(&st_for_save, workspace_id, &root_for_save, path, text, base)
+                            perform_condr_write(
+                                &st_for_save,
+                                workspace_id,
+                                &root_for_save,
+                                path,
+                                text,
+                                base,
+                            )
                         })
                         .await;
                 }
-                other => {
+                Ok(other) => {
                     if let Some(update) = convert_event(other) {
                         shared_state
                             .lock()
@@ -187,6 +253,20 @@ fn ensure_bridge(
                             .editors
                             .publish_update(workspace_id, update);
                     }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        "editor event forwarder for workspace {workspace_id:?} lagged by {skipped} events"
+                    );
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    shared_state
+                        .lock()
+                        .or_abort()
+                        .editors
+                        .evict_bridge_if_same(workspace_id, &forward_bridge);
+                    break;
                 }
             }
         }
@@ -223,6 +303,7 @@ fn open_buffer(
         };
         let snap = handle
             .block_on(bridge.open_buffer(request.path, &text, version))
+            .inspect_err(|err| evict_if_closed(&state, request.workspace_id, &bridge, err))
             .map_err(nvim_failure)?;
         Ok(convert_snapshot(snap))
     })
@@ -245,6 +326,7 @@ fn close_buffer(
         };
         handle
             .block_on(bridge.close_buffer(BufferId(request.buffer_id)))
+            .inspect_err(|err| evict_if_closed(&state, request.workspace_id, &bridge, err))
             .map_err(nvim_failure)
     })
 }
@@ -260,9 +342,10 @@ fn send_keys(
         let buf = BufferId(request.buffer_id);
         let snap = handle
             .block_on(async {
-                bridge.send_keys(&request.keys).await?;
+                bridge.send_keys(buf, &request.keys).await?;
                 bridge.buffer_snapshot(buf).await
             })
+            .inspect_err(|err| evict_if_closed(&state, request.workspace_id, &bridge, err))
             .map_err(nvim_failure)?;
         Ok(convert_snapshot(snap))
     })
@@ -285,6 +368,7 @@ fn save_buffer(
                     perform_condr_write(&st_clone, request.workspace_id, &root, path, text, base)
                 },
             ))
+            .inspect_err(|err| evict_if_closed(&state, request.workspace_id, &bridge, err))
             .map_err(nvim_failure)?;
         match outcome {
             SaveOutcome::Saved { new_version } => Ok(EditorSaveReply::Saved {
@@ -324,6 +408,7 @@ fn resolve_conflict(
                     perform_condr_write(&st_clone, request.workspace_id, &root, path, text, base)
                 },
             ))
+            .inspect_err(|err| evict_if_closed(&state, request.workspace_id, &bridge, err))
             .map_err(nvim_failure)?;
         Ok(convert_snapshot(snap))
     })
@@ -341,21 +426,15 @@ fn request_completion(
             .block_on(async {
                 let mut rx = bridge.subscribe();
                 let req_id = bridge.request_completion(BufferId(request.buffer_id)).await?;
-                let res = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        if let Ok(EditorEvent::CompletionReady {
-                            request_id, items, ..
-                        }) = rx.recv().await
-                            && request_id == req_id
-                        {
-                            return items;
-                        }
-                    }
-                })
+                let res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    recv_matching_completion(&mut rx, req_id),
+                )
                 .await
                 .unwrap_or_default();
                 Ok::<_, NvimError>(res)
             })
+            .inspect_err(|err| evict_if_closed(&state, request.workspace_id, &bridge, err))
             .map_err(nvim_failure)?;
         Ok(EditorCompletionList {
             items: items
@@ -383,23 +462,15 @@ fn request_hover(
             .block_on(async {
                 let mut rx = bridge.subscribe();
                 let req_id = bridge.request_hover(BufferId(request.buffer_id)).await?;
-                let res = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        if let Ok(EditorEvent::HoverReady {
-                            request_id,
-                            contents,
-                            ..
-                        }) = rx.recv().await
-                            && request_id == req_id
-                        {
-                            return contents;
-                        }
-                    }
-                })
+                let res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    recv_matching_hover(&mut rx, req_id),
+                )
                 .await
                 .unwrap_or_default();
                 Ok::<_, NvimError>(res)
             })
+            .inspect_err(|err| evict_if_closed(&state, request.workspace_id, &bridge, err))
             .map_err(nvim_failure)?;
         Ok(EditorHoverInfo { contents })
     })
@@ -592,5 +663,80 @@ fn convert_event(event: EditorEvent) -> Option<EditorUpdate> {
         EditorEvent::CompletionReady { .. }
         | EditorEvent::HoverReady { .. }
         | EditorEvent::WriteRequested { .. } => None,
+    }
+}
+
+async fn recv_matching_completion(
+    rx: &mut tokio::sync::broadcast::Receiver<EditorEvent>,
+    req_id: u64,
+) -> Vec<condr_nvim::CompletionItem> {
+    loop {
+        match rx.recv().await {
+            Ok(EditorEvent::CompletionReady {
+                request_id, items, ..
+            }) if request_id == req_id => return items,
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Vec::new(),
+        }
+    }
+}
+
+async fn recv_matching_hover(
+    rx: &mut tokio::sync::broadcast::Receiver<EditorEvent>,
+    req_id: u64,
+) -> String {
+    loop {
+        match rx.recv().await {
+            Ok(EditorEvent::HoverReady {
+                request_id,
+                contents,
+                ..
+            }) if request_id == req_id => return contents,
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{recv_matching_completion, recv_matching_hover};
+    use condr_nvim::{BufferId, CompletionItem, EditorEvent};
+
+    #[test]
+    fn lsp_receivers_survive_lagged_events_and_exit_immediately_on_closed_channel() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::broadcast::channel::<EditorEvent>(2);
+            // Overflow capacity so the receiver observes `RecvError::Lagged` before our target.
+            for id in 1..=4u64 {
+                let _ = tx.send(EditorEvent::HoverReady {
+                    buffer_id: BufferId(1),
+                    request_id: id,
+                    contents: format!("doc-{id}"),
+                });
+            }
+            let _ = tx.send(EditorEvent::CompletionReady {
+                buffer_id: BufferId(1),
+                request_id: 99,
+                items: vec![CompletionItem {
+                    label: "println!".into(),
+                    detail: "macro".into(),
+                    insert_text: "println!".into(),
+                    kind: 15,
+                }],
+            });
+            let items = recv_matching_completion(&mut rx, 99).await;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].label, "println!");
+
+            // Dropping the sender closes the channel: hover must exit immediately without spinning.
+            drop(tx);
+            let hover = recv_matching_hover(&mut rx, 100).await;
+            assert!(hover.is_empty());
+        });
     }
 }

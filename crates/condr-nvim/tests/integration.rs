@@ -62,7 +62,7 @@ async fn modal_editing_and_acwrite_save_interception() {
 
     // Insert a second line using modal Vim keys.
     bridge
-        .send_keys("o// edited in nvim<Esc>")
+        .send_keys(snap.buffer_id, "o// edited in nvim<Esc>")
         .await
         .expect("send modal keys");
 
@@ -74,7 +74,7 @@ async fn modal_editing_and_acwrite_save_interception() {
     assert_eq!(updated.sync_state, BufferSyncState::Dirty);
 
     // Trigger :w inside Neovim -> must emit WriteRequested and NOT touch disk directly.
-    bridge.send_keys(":w<CR>").await.unwrap();
+    bridge.send_keys(snap.buffer_id, ":w<CR>").await.unwrap();
     let write_event = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Ok(EditorEvent::WriteRequested { path, text, .. }) = events.recv().await {
@@ -134,7 +134,7 @@ async fn external_agent_edit_silently_reloads_clean_buffer_and_conflicts_on_dirt
     assert_eq!(after_reload.sync_state, BufferSyncState::Clean);
 
     // 2. User edits buffer (now dirty), then coding agent edits disk -> Conflict!
-    bridge.send_keys("A // user edit<Esc>").await.unwrap();
+    bridge.send_keys(snap.buffer_id, "A // user edit<Esc>").await.unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     let dirty_snap = bridge.buffer_snapshot(snap.buffer_id).await.unwrap();
     assert_eq!(dirty_snap.sync_state, BufferSyncState::Dirty);
@@ -172,7 +172,7 @@ async fn external_agent_edit_silently_reloads_clean_buffer_and_conflicts_on_dirt
     assert_eq!(reloaded.sync_state, BufferSyncState::Clean);
 
     // Trigger another conflict and resolve via KeepMineOverwrite.
-    bridge.send_keys("cclet mine = true;<Esc>").await.unwrap();
+    bridge.send_keys(snap.buffer_id, "cclet mine = true;<Esc>").await.unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = bridge
         .on_external_disk_change(&rel, 40, "let agent = true;")
@@ -253,6 +253,75 @@ async fn diagnostics_from_neovim_stream_to_bridge_events() {
     assert_eq!(diags[0].start_col, 13);
     assert_eq!(diags[0].source, "rust-analyzer");
     assert!(diags[0].message.contains("mismatched types"));
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn send_keys_targets_requested_buffer_when_multiple_buffers_are_open() {
+    let root = temp_workspace("multi-buf");
+    let mut cfg = NvimConfig::new(root.clone());
+    cfg.binary = nvim_binary();
+    let bridge = NvimBridge::spawn(cfg).await.expect("spawn nvim");
+
+    let snap_a = bridge
+        .open_buffer(RelativePathBuf::from("a.rs"), "let a = 1;", 1)
+        .await
+        .unwrap();
+    let snap_b = bridge
+        .open_buffer(RelativePathBuf::from("b.rs"), "let b = 2;", 1)
+        .await
+        .unwrap();
+
+    // `b.rs` is currently active in Neovim; sending keys to `snap_a` must edit `a.rs` only.
+    bridge
+        .send_keys(snap_a.buffer_id, "A // edited a<Esc>")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let after_a = bridge.buffer_snapshot(snap_a.buffer_id).await.unwrap();
+    let after_b = bridge.buffer_snapshot(snap_b.buffer_id).await.unwrap();
+    assert_eq!(after_a.lines, vec!["let a = 1; // edited a"]);
+    assert_eq!(after_a.sync_state, BufferSyncState::Dirty);
+    assert_eq!(after_b.lines, vec!["let b = 2;"]);
+    assert_eq!(after_b.sync_state, BufferSyncState::Clean);
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn save_preserves_crlf_line_endings() {
+    let root = temp_workspace("crlf");
+    let mut cfg = NvimConfig::new(root.clone());
+    cfg.binary = nvim_binary();
+    let bridge = NvimBridge::spawn(cfg).await.expect("spawn nvim");
+
+    let snap = bridge
+        .open_buffer(RelativePathBuf::from("win.txt"), "line1\r\nline2\r\n", 1)
+        .await
+        .unwrap();
+    bridge
+        .send_keys(snap.buffer_id, "Goline3<Esc>")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut saved_text = String::new();
+    let outcome = bridge
+        .save_buffer(snap.buffer_id, false, |_, text, _| {
+            saved_text = text.to_owned();
+            SaveOutcome::Saved { new_version: 2 }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, SaveOutcome::Saved { new_version: 2 });
+    assert!(
+        saved_text.contains("\r\n") && !saved_text.replace("\r\n", "").contains('\n'),
+        "expected CRLF-only output, got {saved_text:?}"
+    );
 
     bridge.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

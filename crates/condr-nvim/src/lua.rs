@@ -103,7 +103,17 @@ local condr_lsp_servers = {
   lua = { cmd = { "lua-language-server" }, markers = { ".luarc.json", ".git" } },
 }
 
-function condr.try_start_lsp(bufnr, abs_path)
+local function is_within_root(candidate, workspace_root)
+  if not candidate or candidate == "" then return false end
+  if not workspace_root or workspace_root == "" then return true end
+  local norm_root = workspace_root:gsub("[/\\]+$", "")
+  local norm_cand = candidate:gsub("[/\\]+$", "")
+  if norm_cand == norm_root then return true end
+  return norm_cand:sub(1, #norm_root + 1) == norm_root .. "/"
+    or norm_cand:sub(1, #norm_root + 1) == norm_root .. "\\"
+end
+
+function condr.try_start_lsp(bufnr, abs_path, workspace_root)
   if not vim.lsp or not vim.lsp.start then return end
   if #vim.lsp.get_clients({ bufnr = bufnr }) > 0 then return end
   local ft = vim.bo[bufnr].filetype
@@ -115,8 +125,8 @@ function condr.try_start_lsp(bufnr, abs_path)
   if vim.fs and vim.fs.root then
     root_dir = vim.fs.root(abs_path, spec.markers)
   end
-  if not root_dir then
-    root_dir = vim.fn.fnamemodify(abs_path, ":h")
+  if not is_within_root(root_dir, workspace_root) then
+    root_dir = (workspace_root and workspace_root ~= "") and workspace_root or vim.fn.fnamemodify(abs_path, ":h")
   end
   vim.lsp.start({
     name = "condr-" .. spec.cmd[1],
@@ -125,7 +135,7 @@ function condr.try_start_lsp(bufnr, abs_path)
   }, { bufnr = bufnr })
 end
 
-function condr.open_buffer(abs_path, lines)
+function condr.open_buffer(abs_path, lines, workspace_root)
   local bufnr = api.nvim_create_buf(true, false)
   api.nvim_set_option_value("swapfile", false, { buf = bufnr })
   api.nvim_set_option_value("undofile", false, { buf = bufnr })
@@ -144,7 +154,7 @@ function condr.open_buffer(abs_path, lines)
     pcall(api.nvim_set_option_value, "filetype", detected_ft, { buf = bufnr })
   end
   condr.buffers[bufnr] = true
-  pcall(condr.try_start_lsp, bufnr, abs_path)
+  pcall(condr.try_start_lsp, bufnr, abs_path, workspace_root)
 
   api.nvim_buf_attach(bufnr, false, {
     on_lines = function(_, b, changedtick, firstline, lastline, new_lastline)

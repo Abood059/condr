@@ -53,20 +53,41 @@ pub enum ConflictResolution {
 
 /// Tracks version, dirty state, self-writes, and conflict state for one open buffer.
 #[derive(Clone, Debug)]
+/// Returns `true` when `text` uses `\r\n` exclusively as its line terminator.
+pub fn crlf_only(text: &str) -> bool {
+    let crlf = text.matches("\r\n").count();
+    crlf > 0 && text.matches('\n').count() == crlf && text.matches('\r').count() == crlf
+}
+
+/// Joins Neovim buffer lines using `\r\n` when `crlf` is true, or `\n` otherwise.
+pub fn join_lines(lines: &[String], crlf: bool) -> String {
+    if crlf {
+        lines.join("\r\n")
+    } else {
+        lines.join("\n")
+    }
+}
+
 pub struct BufferSyncTracker {
     pub path: RelativePathBuf,
     pub base_version: u64,
     pub dirty: bool,
+    pub crlf: bool,
     last_written_version: Option<u64>,
     conflict: Option<DiskConflict>,
 }
 
 impl BufferSyncTracker {
     pub fn new(path: RelativePathBuf, base_version: u64) -> Self {
+        Self::new_with_crlf(path, base_version, false)
+    }
+
+    pub fn new_with_crlf(path: RelativePathBuf, base_version: u64, crlf: bool) -> Self {
         Self {
             path,
             base_version,
             dirty: false,
+            crlf,
             last_written_version: None,
             conflict: None,
         }
@@ -201,5 +222,16 @@ mod tests {
 
         assert_eq!(tracker.on_disk_changed(300), ExternalChangeAction::IgnoreSelfWrite);
         assert_eq!(tracker.on_disk_changed(300), ExternalChangeAction::NoChange);
+    }
+
+    #[test]
+    fn crlf_detection_and_join_preserve_line_endings() {
+        assert!(crlf_only("a\r\nb\r\n"));
+        assert!(!crlf_only("a\nb\n"));
+        assert!(!crlf_only("a\r\nb\n"));
+        assert!(!crlf_only("single line"));
+        let lines = vec!["one".to_owned(), "two".to_owned()];
+        assert_eq!(join_lines(&lines, true), "one\r\ntwo");
+        assert_eq!(join_lines(&lines, false), "one\ntwo");
     }
 }

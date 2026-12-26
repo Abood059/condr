@@ -759,6 +759,7 @@ pub(super) fn commit_layout_candidate(
     }
     // Each part of the Server lets go of what it kept for what closed.
     state.git_workspaces_closed();
+    state.editors.retain_workspaces(&state.session);
     let mut removed_terminals = Vec::new();
     if let Some(closed) = closed {
         for pane_id in closed.panes() {

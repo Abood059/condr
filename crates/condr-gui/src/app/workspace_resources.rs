@@ -249,6 +249,7 @@ impl Condr {
             return;
         };
         let session = connection.session();
+        let closed_nvim = self.preview_pane.closed_nvim_buffers(key, session);
         self.right_sidebar.retain_session(key, session);
         self.diff_pane.retain_session(key, session);
         self.git_graph.retain_session(key, session);
@@ -265,6 +266,9 @@ impl Condr {
         connection.git_log.retain(&live, |pane_id| {
             viewer_is(session, pane_id, ViewerKind::GitGraph)
         });
+        for (workspace_id, buffer_id) in closed_nvim {
+            self.nvim_close_buffer(key, workspace_id, buffer_id);
+        }
     }
 
     /// `key` is gone: nothing this Client kept of its Workspaces and Tabs stays.

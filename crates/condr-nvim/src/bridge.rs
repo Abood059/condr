@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::conflict::{
     BufferSyncState, BufferSyncTracker, ConflictResolution, DiskConflict, ExternalChangeAction,
+    crlf_only, join_lines,
 };
 use crate::lua::CONDR_LUA_BOOTSTRAP;
 use crate::rpc::{RpcClient, RpcError, RpcNotification};
@@ -301,6 +302,7 @@ struct BridgeState {
 pub struct NvimBridge {
     workspace_root: PathBuf,
     rpc: RpcClient,
+    input_lock: Mutex<()>,
     state: Arc<Mutex<BridgeState>>,
     events: broadcast::Sender<EditorEvent>,
     next_lsp_request: AtomicU64,
@@ -344,11 +346,16 @@ impl NvimBridge {
         }
 
         // Inject the Condr Lua bridge module.
-        rpc.request(
-            "nvim_exec_lua",
-            vec![Value::from(CONDR_LUA_BOOTSTRAP), Value::Array(vec![])],
-        )
-        .await?;
+        if let Err(err) = rpc
+            .request(
+                "nvim_exec_lua",
+                vec![Value::from(CONDR_LUA_BOOTSTRAP), Value::Array(vec![])],
+            )
+            .await
+        {
+            rpc.shutdown().await;
+            return Err(err.into());
+        }
 
         let state = Arc::new(Mutex::new(BridgeState::default()));
         let (events, _) = broadcast::channel(256);
@@ -362,6 +369,7 @@ impl NvimBridge {
         Ok(Self {
             workspace_root: config.workspace_root,
             rpc,
+            input_lock: Mutex::new(()),
             state,
             events,
             next_lsp_request: AtomicU64::new(1),
@@ -386,6 +394,7 @@ impl NvimBridge {
         }
 
         let abs_path = path.to_path(&self.workspace_root);
+        let crlf = crlf_only(content);
         let lines = split_lines(content);
         let lua_lines = Value::Array(lines.iter().cloned().map(Value::from).collect());
 
@@ -398,6 +407,7 @@ impl NvimBridge {
                     Value::Array(vec![
                         Value::from(abs_path.to_string_lossy().into_owned()),
                         lua_lines,
+                        Value::from(self.workspace_root.to_string_lossy().into_owned()),
                     ]),
                 ],
             )
@@ -415,9 +425,10 @@ impl NvimBridge {
 
         {
             let mut state = self.state.lock().await;
-            state
-                .buffers
-                .insert(buffer_id, BufferSyncTracker::new(path.clone(), base_version));
+            state.buffers.insert(
+                buffer_id,
+                BufferSyncTracker::new_with_crlf(path.clone(), base_version, crlf),
+            );
             state.by_path.insert(path.clone(), buffer_id);
             state.revisions.insert(buffer_id, 1);
         }
@@ -434,8 +445,12 @@ impl NvimBridge {
         })
     }
 
-    /// Sends raw Neovim key notation (e.g. `"iHello<Esc>"`, `"dd"`, `":w<CR>"`).
-    pub async fn send_keys(&self, keys: &str) -> Result<(), NvimError> {
+    /// Sends raw Neovim key notation (e.g. `"iHello<Esc>"`, `"dd"`, `":w<CR>"`) to `buffer_id`.
+    pub async fn send_keys(&self, buffer_id: BufferId, keys: &str) -> Result<(), NvimError> {
+        let _guard = self.input_lock.lock().await;
+        self.rpc
+            .request("nvim_set_current_buf", vec![Value::from(buffer_id.0)])
+            .await?;
         self.rpc
             .request("nvim_input", vec![Value::from(keys)])
             .await?;
@@ -507,9 +522,8 @@ impl NvimBridge {
         F: FnOnce(&RelativePath, &str, Option<u64>) -> SaveOutcome,
     {
         let snapshot = self.buffer_snapshot(buffer_id).await?;
-        let text = snapshot.lines.join("\n");
 
-        let (path, expected_base) = {
+        let (path, expected_base, crlf) = {
             let state = self.state.lock().await;
             let tracker = state
                 .buffers
@@ -518,8 +532,10 @@ impl NvimBridge {
             (
                 tracker.path.clone(),
                 tracker.expected_base_for_save(force_overwrite),
+                tracker.crlf,
             )
         };
+        let text = join_lines(&snapshot.lines, crlf);
 
         let outcome = writer(&path, &text, expected_base);
         match &outcome {
@@ -881,15 +897,15 @@ async fn forward_notifications(
                             .collect()
                     })
                     .unwrap_or_default();
-                let path = {
+                let meta = {
                     let st = state.lock().await;
-                    st.buffers.get(&buffer_id).map(|t| t.path.clone())
+                    st.buffers.get(&buffer_id).map(|t| (t.path.clone(), t.crlf))
                 };
-                if let Some(path) = path {
+                if let Some((path, crlf)) = meta {
                     let _ = events.send(EditorEvent::WriteRequested {
                         buffer_id,
                         path,
-                        text: lines.join("\n"),
+                        text: join_lines(&lines, crlf),
                     });
                 }
             }

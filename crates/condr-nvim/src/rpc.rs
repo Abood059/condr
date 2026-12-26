@@ -177,7 +177,9 @@ async fn read_loop(
             Ok(0) => break,
             Ok(n) => {
                 buffer.extend_from_slice(&chunk[..n]);
-                drain_frames(&mut buffer, &stdin, &pending, &notify_tx).await;
+                if !drain_frames(&mut buffer, &stdin, &pending, &notify_tx).await {
+                    break;
+                }
             }
             Err(err) => {
                 tracing::debug!("condr-nvim stdout read ended: {err}");
@@ -198,7 +200,7 @@ async fn drain_frames(
     stdin: &Arc<Mutex<ChildStdin>>,
     pending: &PendingMap,
     notify_tx: &mpsc::UnboundedSender<RpcNotification>,
-) {
+) -> bool {
     let mut consumed = 0usize;
     loop {
         if consumed >= buffer.len() {
@@ -220,13 +222,14 @@ async fn drain_frames(
             Err(err) => {
                 tracing::warn!("condr-nvim failed to decode MessagePack frame: {err}");
                 buffer.clear();
-                return;
+                return false;
             }
         }
     }
     if consumed > 0 {
         buffer.drain(..consumed);
     }
+    true
 }
 
 async fn dispatch_frame(
