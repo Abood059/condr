@@ -403,7 +403,7 @@ impl Condr {
                             let owner_pick = cx.weak_entity();
                             let label = item.label.clone();
                             let detail = item.detail.clone();
-                            let kind_label = item.kind.clone();
+                            let kind_label = nvim_mode::completion_kind_label(item.kind);
                             let selected = idx == editor.nvim.completion_selected;
                             h_flex()
                                 .id(("nvim-completion-item", idx))
@@ -495,7 +495,7 @@ impl Condr {
                         .enumerate()
                         .map(|(idx, diag)| {
                             let owner_jump = cx.weak_entity();
-                            let line = diag.line;
+                            let line = diag.start_line;
                             let color = match diag.severity {
                                 condr_core::protocol::EditorDiagnosticSeverity::Error => {
                                     theme.danger
@@ -505,7 +505,7 @@ impl Condr {
                                 }
                                 _ => theme.muted_foreground,
                             };
-                            let loc = format!("L{}:{}", diag.line + 1, diag.col + 1);
+                            let loc = format!("L{}:{}", diag.start_line + 1, diag.start_col + 1);
                             let msg = if diag.source.is_empty() {
                                 diag.message.clone()
                             } else {

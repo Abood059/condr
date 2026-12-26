@@ -251,7 +251,7 @@ pub(in crate::app) fn diagnostic_byte_ranges(
 
     let mut out = Vec::with_capacity(diagnostics.len());
     for diag in diagnostics {
-        let start_line = (diag.line as usize).min(line_count.saturating_sub(1));
+        let start_line = (diag.start_line as usize).min(line_count.saturating_sub(1));
         let end_line = (diag.end_line as usize).clamp(start_line, line_count.saturating_sub(1));
 
         let start_line_byte = line_starts[start_line];
@@ -267,7 +267,7 @@ pub(in crate::app) fn diagnostic_byte_ranges(
 
         let start = clamp_utf8_offset(
             text,
-            (start_line_byte + diag.col as usize).min(start_line_end),
+            (start_line_byte + diag.start_col as usize).min(start_line_end),
         );
         let mut end = clamp_utf8_offset(
             text,
@@ -287,6 +287,38 @@ fn clamp_utf8_offset(text: &str, mut byte_offset: usize) -> usize {
         byte_offset -= 1;
     }
     byte_offset
+}
+
+/// Maps an LSP `CompletionItemKind` numeric code to a compact display tag.
+pub(in crate::app) fn completion_kind_label(kind: u32) -> &'static str {
+    match kind {
+        1 => "Text",
+        2 => "Method",
+        3 => "Fn",
+        4 => "Ctor",
+        5 => "Field",
+        6 => "Var",
+        7 => "Class",
+        8 => "Interface",
+        9 => "Mod",
+        10 => "Prop",
+        11 => "Unit",
+        12 => "Value",
+        13 => "Enum",
+        14 => "Keyword",
+        15 => "Snippet",
+        16 => "Color",
+        17 => "File",
+        18 => "Ref",
+        19 => "Folder",
+        20 => "EnumMember",
+        21 => "Const",
+        22 => "Struct",
+        23 => "Event",
+        24 => "Op",
+        25 => "TypeParam",
+        _ => "",
+    }
 }
 
 /// Per-pane Neovim editor state maintained in `condr-gui`.
@@ -1060,18 +1092,18 @@ mod tests {
         let text = "fn main() {\n    let x = foo();\n}\n";
         let diags = vec![
             EditorDiagnostic {
-                line: 1,
+                start_line: 1,
                 end_line: 1,
-                col: 12,
+                start_col: 12,
                 end_col: 17,
                 severity: EditorDiagnosticSeverity::Error,
                 message: "cannot find function `foo`".into(),
                 source: "rustc".into(),
             },
             EditorDiagnostic {
-                line: 99,
+                start_line: 99,
                 end_line: 99,
-                col: 0,
+                start_col: 0,
                 end_col: 5,
                 severity: EditorDiagnosticSeverity::Warning,
                 message: "clamped".into(),
