@@ -905,7 +905,7 @@ impl Condr {
                             let local_dirty = editor.version.is_some()
                                 && editor.state.read(cx).value().as_ref() != editor.base_text;
                             editor.dirty = editor.nvim.dirty || local_dirty;
-                            editor.disk_changed = editor.nvim.conflict.is_some();
+                            editor.disk_changed |= editor.nvim.conflict.is_some();
                         }
                         editor.nvim.sync_diagnostic_marks(&editor.state, cx);
                         editor.nvim.end_remote_apply();
@@ -997,27 +997,38 @@ impl Condr {
             return false;
         };
         let is_diag = matches!(update, EditorUpdate::Diagnostics(_));
-        let reloaded_path = match &update {
-            EditorUpdate::Reloaded(reloaded) => Some(reloaded.path.clone()),
+        let reloaded_info = match &update {
+            EditorUpdate::Reloaded(reloaded) => {
+                Some((reloaded.path.clone(), reloaded.new_version))
+            }
             _ => None,
         };
         let mut changed = false;
         let mut to_reload_files = Vec::new();
         for ((conn, _), editor) in &mut self.preview_pane.editors {
             if *conn == key && editor.workspace_id == workspace_id {
+                let local_dirty = editor.version.is_some()
+                    && editor.state.read(cx).value().as_ref() != editor.base_text;
                 editor.nvim.begin_remote_apply();
                 if editor.nvim.apply_update(update.clone()) {
-                    if let Some(path) = &reloaded_path {
-                        editor.dirty = false;
-                        editor.disk_changed = false;
-                        editor.version = None;
-                        editor.shown = Some((path.clone(), 0));
-                        to_reload_files.push(path.clone());
+                    if let Some((path, new_version)) = &reloaded_info {
+                        if local_dirty {
+                            // Preserve unsaved local GPUI edits and surface the disk change.
+                            editor.dirty = true;
+                            editor.disk_changed = true;
+                            editor.nvim.dirty = true;
+                            editor.nvim.conflict =
+                                Some((editor.version.unwrap_or(0), *new_version));
+                        } else {
+                            editor.dirty = false;
+                            editor.disk_changed = false;
+                            editor.version = None;
+                            editor.shown = Some((path.clone(), 0));
+                            to_reload_files.push(path.clone());
+                        }
                     } else {
-                        let local_dirty = editor.version.is_some()
-                            && editor.state.read(cx).value().as_ref() != editor.base_text;
                         editor.dirty = editor.nvim.dirty || local_dirty;
-                        editor.disk_changed = editor.nvim.conflict.is_some();
+                        editor.disk_changed |= editor.nvim.conflict.is_some();
                     }
                     if is_diag {
                         editor.nvim.sync_diagnostic_marks(&editor.state, cx);
